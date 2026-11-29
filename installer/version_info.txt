@@ -1,0 +1,38 @@
+# UTF-8
+#
+# Windows PE Version Resource for TurboIDM.exe & TurboIDM-Portable.exe
+# Embedded automatically by build_exe.py (--version-file) so Windows Explorer
+# Properties -> Details shows Publisher / Company: MD. ZIHAD.
+
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(6, 42, 0, 0),
+    prodvers=(6, 42, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', 'MD. ZIHAD'),
+            StringStruct('FileDescription', 'TurboIDM - Classic Internet Download Manager'),
+            StringStruct('FileVersion', '6.42.0.0'),
+            StringStruct('InternalName', 'TurboIDM'),
+            StringStruct('LegalCopyright', 'Copyright (c) 2026 MD. ZIHAD'),
+            StringStruct('OriginalFilename', 'TurboIDM.exe'),
+            StringStruct('ProductName', 'TurboIDM'),
+            StringStruct('ProductVersion', '6.42.0.0')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)

@@ -1,0 +1,112 @@
+name: Build & Release TurboIDM Windows Installer (.exe)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag name (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout TurboIDM repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build TurboIDM executables (onedir + portable onefile)
+        run: |
+          python build_exe.py --both
+
+      - name: Ensure Inno Setup Compiler (ISCC) is available
+        shell: powershell
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            echo "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } elseif (-not $iscc) {
+            choco install innosetup -y --no-progress
+            echo "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Digitally Sign App Executables (Optional — when Code Signing Secrets are set)
+        if: ${{ secrets.CODESIGN_CERT_BASE64 != '' && secrets.CODESIGN_CERT_PASSWORD != '' }}
+        shell: powershell
+        env:
+          CERT_B64: ${{ secrets.CODESIGN_CERT_BASE64 }}
+          CERT_PASS: ${{ secrets.CODESIGN_CERT_PASSWORD }}
+        run: |
+          $pfxPath = "$env:TEMP\codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          foreach ($f in @("dist\TurboIDM\TurboIDM.exe", "dist\TurboIDM-Portable.exe")) {
+            if (Test-Path $f) {
+              & $signtool.FullName sign /f $pfxPath /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $f
+            }
+          }
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+
+      - name: Compile Single-File Windows Installer (TurboIDM-Setup.exe)
+        run: |
+          iscc installer\TurboIDM.iss
+
+      - name: Digitally Sign Windows Installer (Optional — when Code Signing Secrets are set)
+        if: ${{ secrets.CODESIGN_CERT_BASE64 != '' && secrets.CODESIGN_CERT_PASSWORD != '' }}
+        shell: powershell
+        env:
+          CERT_B64: ${{ secrets.CODESIGN_CERT_BASE64 }}
+          CERT_PASS: ${{ secrets.CODESIGN_CERT_PASSWORD }}
+        run: |
+          $pfxPath = "$env:TEMP\codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $signtool.FullName sign /f $pfxPath /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\installer\TurboIDM-Setup.exe"
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TurboIDM-Windows-Release
+          path: |
+            dist/installer/TurboIDM-Setup.exe
+            dist/TurboIDM-Portable.exe
+
+      - name: Publish GitHub Release with Single .exe Installer
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          name: TurboIDM ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }} (Windows)
+          generate_release_notes: true
+          body: |
+            ## TurboIDM — Classic Internet Download Manager (Windows)
+
+            ### 1-Click Install (Recommended)
+            1. Download **`TurboIDM-Setup.exe`** below.
+            2. Double-click to install (Desktop & Start Menu shortcuts included).
+            3. Right after install finishes, **TurboIDM launches automatically and opens your browser** with the 1-click **Add Browser Extension** guide!
+
+            ### Portable Version
+            - Prefer no installation? Download **`TurboIDM-Portable.exe`** and run it directly.
+          files: |
+            dist/installer/TurboIDM-Setup.exe
+            dist/TurboIDM-Portable.exe
