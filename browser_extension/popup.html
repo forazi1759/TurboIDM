@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>TurboIDM Integration</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="header">
+    <img src="icons/icon48.png" alt="TurboIDM" class="logo" />
+    <div>
+      <div class="title">TurboIDM 6.42</div>
+      <div class="subtitle">Browser Integration Module</div>
+    </div>
+  </div>
+
+  <div id="statusBox" class="status-box offline">
+    <span id="statusDot" class="dot"></span>
+    <span id="statusText">Checking TurboIDM desktop app...</span>
+  </div>
+
+  <div id="statsRow" class="stats-row" style="display:none;">
+    <span>Active: <strong id="activeCount">0</strong></span>
+    <span>Speed: <strong id="totalSpeed">0 B/sec</strong></span>
+  </div>
+
+  <!-- ★ CHROME HIJACK MAIN SWITCH ★ -->
+  <div class="section" style="border: 1.5px solid #1A8718; background: #F2FBF1;">
+    <label class="toggle-row" style="font-weight:700; color:#154A16;">
+      <input type="checkbox" id="enabledChk" checked />
+      <span>🔒 Chrome Download Hijack — Sob download TurboIDM e niye nao</span>
+    </label>
+    <div style="font-size:11px; color:#2F5E2E; line-height:1.4; padding-left:22px;">
+      ON thakle Chrome er default downloader OFF — sob file auto TurboIDM e intercept hobe (IDM er moto!)
+    </div>
+    <label class="toggle-row" style="margin-top:4px;">
+      <input type="checkbox" id="takeoverAllChk" checked />
+      <span>Take over <b>all</b> file types (Recommended)</span>
+    </label>
+    <div class="hijack-note" id="hijackStatus" style="font-size:11px; color:#6B7A90; padding: 4px 0 0 22px;"></div>
+  </div>
+
+  <div class="section">
+    <label class="toggle-row">
+      <input type="checkbox" id="videoBtnChk" checked />
+      <span>Show "Download this video" bar</span>
+    </label>
+    <label class="toggle-row">
+      <input type="checkbox" id="showFileInfoChk" checked />
+      <span>Show "Download File Info" popup first</span>
+    </label>
+    <div class="port-row">
+      <label for="portInput">Desktop Port:</label>
+      <input type="number" id="portInput" min="1024" max="65535" value="9614" />
+    </div>
+    <div class="port-row" style="border-top:none; padding-top:6px;">
+      <label for="minSizeInput" style="font-size:11.5px;">Min size to hijack (KB, 0 = all):</label>
+      <input type="number" id="minSizeInput" min="0" max="100000" value="0" style="width:70px;" />
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="grabVideoBtn" class="btn-primary">Download Video from Current Tab</button>
+    <div style="text-align:center; margin-top:6px; font-size:11px; color:#5A6B84;">
+      TurboIDM Desktop App <b>open</b> rakhun, nahole Chrome default e download hobe
+    </div>
+  </div>
+
+  <div id="feedback" class="feedback"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

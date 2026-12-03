@@ -1,0 +1,26 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# PyInstaller, Windows Installer & Code Signing outputs
+build/
+dist/
+*.spec
+*.pfx
+*.p12
+*.cer
+installer/Output/
+
+# Local runtime databases, logs & IDE files
+*.db
+*.db-wal
+*.db-shm
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
