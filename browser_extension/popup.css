@@ -1,0 +1,148 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 288px;
+  font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+  font-size: 12.5px;
+  background: #F2F5FA;
+  color: #1A2636;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: linear-gradient(180deg, #1E63B3 0%, #2C7FD8 100%);
+  color: #FFFFFF;
+  border-bottom: 2px solid #144A87;
+}
+
+.logo {
+  width: 34px;
+  height: 34px;
+}
+
+.title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.subtitle {
+  font-size: 11px;
+  color: #D7ECFF;
+}
+
+.status-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 12px 6px;
+  padding: 7px 10px;
+  border-radius: 3px;
+  border: 1px solid #C0CEDF;
+  background: #FFFFFF;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.status-box.online {
+  border-color: #79C777;
+  background: #F1FBF1;
+  color: #166B14;
+}
+
+.status-box.offline {
+  border-color: #E2A29F;
+  background: #FDF3F2;
+  color: #A61F1A;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #C4302B;
+  flex-shrink: 0;
+}
+
+.status-box.online .dot {
+  background: #27B025;
+}
+
+.stats-row {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 12px 8px;
+  padding: 5px 10px;
+  background: #E8F0FA;
+  border: 1px solid #C2D4EA;
+  border-radius: 3px;
+  font-size: 11.5px;
+  color: #1D3A5C;
+}
+
+.section {
+  margin: 6px 12px 10px;
+  padding: 9px 10px;
+  background: #FFFFFF;
+  border: 1px solid #C4D1E0;
+  border-radius: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.port-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+  border-top: 1px solid #E8EEF5;
+}
+
+.port-row input {
+  width: 80px;
+  padding: 3px 6px;
+  border: 1px solid #A7B7CA;
+  border-radius: 2px;
+  font-size: 12px;
+}
+
+.actions {
+  padding: 0 12px 10px;
+}
+
+.btn-primary {
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #FFFFFF;
+  background: linear-gradient(180deg, #62C957 0%, #27A622 100%);
+  border: 1px solid #1C7A18;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.btn-primary:hover {
+  background: linear-gradient(180deg, #74D869 0%, #2FB62A 100%);
+}
+
+.feedback {
+  padding: 0 12px 10px;
+  font-size: 11.5px;
+  color: #1E5A9C;
+  min-height: 16px;
+}
