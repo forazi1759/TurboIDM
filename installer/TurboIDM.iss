@@ -8,7 +8,7 @@
 ; ============================================================================
 
 #define MyAppName "TurboIDM"
-#define MyAppVersion "6.42.2"
+#define MyAppVersion "6.42.3"
 #define MyAppPublisher "MD. ZIHAD"
 #define MyAppExeName "TurboIDM.exe"
 

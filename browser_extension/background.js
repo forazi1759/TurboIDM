@@ -634,87 +634,334 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 // ================================================================
-// ★ CORE CHROME DOWNLOAD HIJACK (IDM er moto 100% Takeover) ★
-// Chrome er sob download request ke intercept kore TurboIDM e pathano hobe!
-// Jokhon user Chrome e kothao download click korbe, ei extension seta dhore
-// Chrome er default downloader ke cancel kore TurboIDM Desktop app e forward korbe.
-// Requirement: TurboIDM Desktop App running thakte hobe (127.0.0.1:9614)
+// ★ CORE CHROME DOWNLOAD HIJACK — DUAL-LOCK ENGINE (Real IDM Style) ★
+// Why Chrome's native "Save As" dialog previously appeared:
+//   `downloads.onCreated` is non-blocking — while awaiting async storage/HTTP,
+//   Chromium's C++ DownloadTargetDeterminer rushed ahead and opened Win32 "Save As"!
+// Solution (exact Real IDM architecture):
+//   1. Synchronous `cachedSettings` in RAM + `downloads.onDeterminingFilename` returning `true`
+//      SYNCHRONOUSLY -> freezes Chromium BEFORE "Save As" can ever open!
+//   2. Immediately `downloads.cancel` + `downloads.erase` FIRST, then POST to TurboIDM!
+//   3. `downloads.setUiOptions({ enabled: false })` hides Chrome's download bubble while active!
+//   4. `downloads.onCreated` (300ms fallback) + `downloads.onChanged` cleanup catch every edge case!
 // ================================================================
-chrome.downloads.onCreated.addListener(async (item) => {
-  const settings = await getSettings();
-  // Master hijack switch OFF thakle Chrome default downloader e cholbe
-  if (!settings.enabled || settings.takeoverAllDownloads === false) return;
 
-  const url = item.finalUrl || item.url;
-  if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
-    return;
-  }
+let cachedSettings = { ...DEFAULT_SETTINGS };
+const hijackedDownloadIds = new Set();
+const recentForwardedUrls = new Map();
+const SKIP_WEBPAGE_MIMES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "multipart/related",
+  "application/x-mimearchive"
+]);
 
-  // Excluded domains check (user chaile kichu site e TurboIDM hijack off rakhte parbe)
+function refreshCachedSettings() {
   try {
-    const host = new URL(url).hostname.toLowerCase();
-    if (Array.isArray(settings.excludedDomains) && settings.excludedDomains.length > 0) {
-      for (const d of settings.excludedDomains) {
-        if (host === d.toLowerCase() || host.endsWith("." + d.toLowerCase())) return;
+    chrome.storage.sync.get(DEFAULT_SETTINGS, (stored) => {
+      if (!chrome.runtime.lastError && stored) {
+        cachedSettings = { ...DEFAULT_SETTINGS, ...stored };
+        updateChromeDownloadUiState();
       }
+    });
+  } catch (_) {}
+}
+
+refreshCachedSettings();
+
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "sync") {
+      for (const [k, v] of Object.entries(changes)) {
+        cachedSettings[k] = v.newValue !== undefined ? v.newValue : DEFAULT_SETTINGS[k];
+      }
+      updateChromeDownloadUiState();
+    }
+  });
+}
+
+function setChromeDownloadUiEnabled(enabled) {
+  try {
+    if (chrome.downloads && typeof chrome.downloads.setUiOptions === "function") {
+      chrome.downloads.setUiOptions({ enabled: Boolean(enabled) }, () => {
+        void chrome.runtime.lastError;
+      });
     }
   } catch (_) {}
+}
 
-  // Minimum size filter — default 0 mane sob size intercept (IDM style full hijack)
-  const minBytes = (settings.minSizeKB || 0) * 1024;
-  if (minBytes > 0 && item.fileSize > 0 && item.fileSize < minBytes) {
+async function updateChromeDownloadUiState() {
+  if (!cachedSettings.enabled || cachedSettings.takeoverAllDownloads === false) {
+    setChromeDownloadUiEnabled(true);
     return;
   }
+  const alive = await pingDesktopApp(cachedSettings.port);
+  // Hide Chrome's built-in download bubble/shelf ONLY when TurboIDM desktop app is running!
+  setChromeDownloadUiEnabled(!alive);
+  if (alive && alive.version) {
+    maybeAutoReloadUpdatedExtension(alive.version);
+  }
+}
 
-  // Ignored extensions — egula browser e normal e download hobe, TurboIDM e jabe na
-  const cleanName = (item.filename || "").split(/[\\/]/).pop() || "";
+function maybeAutoReloadUpdatedExtension(desktopVersion) {
+  try {
+    const extVersion = chrome.runtime.getManifest().version || "";
+    if (!desktopVersion || !extVersion || desktopVersion === extVersion) return;
+    chrome.storage.local.get({ lastAutoReloadVersion: "" }, (st) => {
+      if (st && st.lastAutoReloadVersion === desktopVersion) return;
+      chrome.storage.local.set({ lastAutoReloadVersion: desktopVersion }, () => {
+        setTimeout(() => {
+          try {
+            chrome.runtime.reload();
+          } catch (_) {}
+        }, 400);
+      });
+    });
+  } catch (_) {}
+}
+
+updateChromeDownloadUiState();
+
+function isExcludedDomainUrl(url, excludedList) {
+  if (!Array.isArray(excludedList) || excludedList.length === 0) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    for (const raw of excludedList) {
+      const d = String(raw || "").trim().toLowerCase();
+      if (d && (host === d || host.endsWith("." + d))) return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function isIgnoredFileOrMime(filename, mimeType, ignoredExts) {
+  const mime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  if (mime && SKIP_WEBPAGE_MIMES.has(mime)) return true;
+  const cleanName = String(filename || "").split(/[\\/]/).pop() || "";
   const ext = cleanName.includes(".") ? cleanName.split(".").pop().toLowerCase() : "";
-  if (ext && Array.isArray(settings.ignoredExtensions) && settings.ignoredExtensions.includes(ext)) {
-    return;
-  }
+  if (ext && Array.isArray(ignoredExts) && ignoredExts.includes(ext)) return true;
+  return false;
+}
 
-  // TurboIDM Desktop App running ache kina check (IDM er moto — app na cholle Chrome default e chalabe)
-  const alive = await pingDesktopApp(settings.port);
-  if (!alive) {
-    // Optional: user ke notify kora jete pare, kintu silent thakle Chrome default downloader cholbe
-    return;
+function wasUrlJustForwarded(url) {
+  const now = Date.now();
+  for (const [k, ts] of recentForwardedUrls.entries()) {
+    if (now - ts > 3500) recentForwardedUrls.delete(k);
   }
+  return recentForwardedUrls.has(url);
+}
 
-  // Chrome er cookies + referrer + UA soho TurboIDM e pathao — tahole login-required / protected file o download hobe!
+function markUrlForwarded(url) {
+  recentForwardedUrls.set(url, Date.now());
+}
+
+function safeSuggest(suggestFn) {
+  if (typeof suggestFn !== "function") return;
+  try {
+    suggestFn();
+  } catch (_) {}
+}
+
+function cancelAndEraseDownload(downloadId) {
+  return new Promise((resolve) => {
+    try {
+      chrome.downloads.cancel(downloadId, () => {
+        void chrome.runtime.lastError;
+        chrome.downloads.erase({ id: downloadId }, () => {
+          void chrome.runtime.lastError;
+          resolve();
+        });
+        // Second erase pass 180ms later ensures zero lingering 'Canceled' item in Chrome UI
+        setTimeout(() => {
+          try {
+            chrome.downloads.erase({ id: downloadId }, () => void chrome.runtime.lastError);
+          } catch (_) {}
+        }, 180);
+      });
+    } catch (_) {
+      resolve();
+    }
+  });
+}
+
+function flashHijackBadge() {
+  try {
+    chrome.action.setBadgeText({ text: "IDM" });
+    chrome.action.setBadgeBackgroundColor({ color: "#1A8718" });
+    setTimeout(() => {
+      try {
+        chrome.action.setBadgeText({ text: "" });
+      } catch (_) {}
+    }, 2500);
+  } catch (_) {}
+}
+
+async function handoffDownloadToTurboIDM(item, settings, sourceTag) {
+  const url = item.finalUrl || item.url || "";
+  const cleanName = (item.filename || "").split(/[\\/]/).pop() || "";
+  const knownSize =
+    item.totalBytes && item.totalBytes > 0
+      ? item.totalBytes
+      : item.fileSize && item.fileSize > 0
+        ? item.fileSize
+        : 0;
+  const reqHdr = mediaReqHeaders.get(url) || mediaReqHeaders.get(item.url || "") || {};
+  const referrer = item.referrer || reqHdr.referer || "";
   const cookies = await getCookieHeaderForUrl(url);
+
   const res = await postToTurboIDM(
     "/api/download",
     {
       url,
       filename: cleanName,
-      referrer: item.referrer || "",
+      referrer,
       cookies,
       userAgent: navigator.userAgent,
-      fileSize: item.fileSize > 0 ? item.fileSize : 0,
+      fileSize: knownSize,
       mimeType: item.mime || "",
-      hijackedFrom: "chrome_downloads_api"
+      hijackedFrom: sourceTag
     },
     settings.port,
     5000
   );
-  // TurboIDM successfully accept korle Chrome er default download ke CANCEL + ERASE kore dao (IDM er moto!)
   if (res.ok) {
-    try {
-      chrome.downloads.cancel(item.id, () => {
-        void chrome.runtime.lastError;
-        chrome.downloads.erase({ id: item.id }, () => {
-          void chrome.runtime.lastError;
-        });
-      });
-    } catch (_) {}
-    // Optional: badge update koro jeno user bujhe hijack kaj koreche
-    try {
-      chrome.action.setBadgeText({ text: "IDM" });
-      chrome.action.setBadgeBackgroundColor({ color: "#1A8718" });
-      setTimeout(() => chrome.action.setBadgeText({ text: "" }), 2500);
-    } catch (_) {}
+    flashHijackBadge();
   }
+  return res.ok;
+}
+
+// ★ LOCK #1: Synchronous `onDeterminingFilename` Blocker (BLOCKS Chrome "Save As" 100%!) ★
+if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (!cachedSettings.enabled || cachedSettings.takeoverAllDownloads === false) {
+      return false;
+    }
+    const url = item.finalUrl || item.url || "";
+    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+      return false;
+    }
+    if (isExcludedDomainUrl(url, cachedSettings.excludedDomains)) {
+      return false;
+    }
+    if (isIgnoredFileOrMime(item.filename, item.mime, cachedSettings.ignoredExtensions)) {
+      return false;
+    }
+    const minBytes = (cachedSettings.minSizeKB || 0) * 1024;
+    const knownBytes =
+      item.totalBytes && item.totalBytes > 0
+        ? item.totalBytes
+        : item.fileSize && item.fileSize > 0
+          ? item.fileSize
+          : 0;
+    if (minBytes > 0 && knownBytes > 0 && knownBytes < minBytes) {
+      return false;
+    }
+
+    // Returning `true` synchronously FREEZES Chromium's DownloadTargetDeterminer right here,
+    // strictly BEFORE the Windows "Save As" dialog (`GetSaveFileNameW`) can ever open!
+    (async () => {
+      try {
+        const settings = await getSettings();
+        if (!settings.enabled || settings.takeoverAllDownloads === false) {
+          setChromeDownloadUiEnabled(true);
+          safeSuggest(suggest);
+          return;
+        }
+        const alive = await pingDesktopApp(settings.port);
+        if (!alive) {
+          setChromeDownloadUiEnabled(true);
+          safeSuggest(suggest);
+          return;
+        }
+
+        setChromeDownloadUiEnabled(false);
+        if (alive.version) maybeAutoReloadUpdatedExtension(alive.version);
+
+        hijackedDownloadIds.add(item.id);
+        setTimeout(() => hijackedDownloadIds.delete(item.id), 30000);
+
+        // 1) Cancel & erase in Chrome FIRST while DownloadTargetDeterminer is still frozen!
+        await cancelAndEraseDownload(item.id);
+        safeSuggest(suggest);
+
+        // 2) Send exact URL + filename + fileSize + cookies to TurboIDM Desktop App
+        if (!wasUrlJustForwarded(url)) {
+          markUrlForwarded(url);
+          await handoffDownloadToTurboIDM(item, settings, "onDeterminingFilename");
+        }
+      } catch (_) {
+        safeSuggest(suggest);
+      }
+    })();
+
+    return true;
+  });
+}
+
+// ★ LOCK #2: `onCreated` 300ms Backup Guard + `onChanged` Cleanup ★
+chrome.downloads.onCreated.addListener((item) => {
+  if (!cachedSettings.enabled || cachedSettings.takeoverAllDownloads === false) return;
+  const initialUrl = item.finalUrl || item.url || "";
+  if (!initialUrl.startsWith("http://") && !initialUrl.startsWith("https://")) return;
+  if (isExcludedDomainUrl(initialUrl, cachedSettings.excludedDomains)) return;
+
+  // Give `onDeterminingFilename` (fires in ~1-5ms) priority so it blocks "Save As" cleanly;
+  // only step in if `onDeterminingFilename` didn't already intercept this download ID!
+  setTimeout(async () => {
+    if (hijackedDownloadIds.has(item.id)) return;
+    const settings = await getSettings();
+    if (!settings.enabled || settings.takeoverAllDownloads === false) return;
+
+    let latest = item;
+    try {
+      const found = await chrome.downloads.search({ id: item.id });
+      if (found && found[0]) latest = found[0];
+    } catch (_) {}
+
+    if (hijackedDownloadIds.has(item.id)) return;
+    if (latest.state && latest.state !== "in_progress") return;
+
+    const url = latest.finalUrl || latest.url || "";
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return;
+    if (isExcludedDomainUrl(url, settings.excludedDomains)) return;
+    if (isIgnoredFileOrMime(latest.filename, latest.mime, settings.ignoredExtensions)) return;
+
+    const minBytes = (settings.minSizeKB || 0) * 1024;
+    const knownBytes =
+      latest.totalBytes && latest.totalBytes > 0
+        ? latest.totalBytes
+        : latest.fileSize && latest.fileSize > 0
+          ? latest.fileSize
+          : 0;
+    if (minBytes > 0 && knownBytes > 0 && knownBytes < minBytes) return;
+
+    const alive = await pingDesktopApp(settings.port);
+    if (!alive) {
+      setChromeDownloadUiEnabled(true);
+      return;
+    }
+
+    setChromeDownloadUiEnabled(false);
+    hijackedDownloadIds.add(item.id);
+    setTimeout(() => hijackedDownloadIds.delete(item.id), 30000);
+
+    await cancelAndEraseDownload(item.id);
+    if (!wasUrlJustForwarded(url)) {
+      markUrlForwarded(url);
+      await handoffDownloadToTurboIDM(latest, settings, "onCreated_fallback");
+    }
+  }, 300);
 });
+
+if (chrome.downloads && chrome.downloads.onChanged) {
+  chrome.downloads.onChanged.addListener((delta) => {
+    if (delta && hijackedDownloadIds.has(delta.id) && delta.state && delta.state.current === "interrupted") {
+      try {
+        chrome.downloads.erase({ id: delta.id }, () => void chrome.runtime.lastError);
+      } catch (_) {}
+    }
+  });
+}
 
 // Handle messages from content.js (floating IDM video bar + dropdown) & popup.js
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

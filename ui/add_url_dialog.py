@@ -196,6 +196,7 @@ class DownloadInfoDialog(QDialog):
         self.auth_pass = auth_pass
         self.chosen_action = self.ACTION_CANCEL
         self._probed_size = suggested_size
+        self._suggested_filename = suggested_filename.strip()
         self._resume_capable = is_video_stream
         self._user_edited_path = False
         self._is_video_stream = is_video_stream
@@ -522,13 +523,23 @@ class DownloadInfoDialog(QDialog):
             return
 
         self.url = res.final_url or self.url
-        self._probed_size = res.total_size
+        if res.total_size > 0:
+            self._probed_size = res.total_size
         self._resume_capable = res.resume_capable
 
-        if res.filename and not self._user_edited_path:
+        # Preserve Chrome's exact Content-Disposition filename if probe only got a generic .bin name
+        has_good_suggested = bool(
+            self._suggested_filename
+            and "." in self._suggested_filename
+            and not self._suggested_filename.lower().endswith(".bin")
+        )
+        probe_is_generic = not res.filename or res.filename.lower().endswith(".bin")
+        if res.filename and not self._user_edited_path and not (has_good_suggested and probe_is_generic):
             self._apply_filename_and_category(res.filename)
 
-        self.size_lbl.setText(format_bytes(res.total_size) if res.total_size > 0 else "Unknown")
+        self.size_lbl.setText(
+            format_bytes(self._probed_size) if self._probed_size > 0 else "Unknown"
+        )
 
     def _persist_remembered_path(self) -> None:
         if not self.remember_group.isChecked():

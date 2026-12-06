@@ -84,7 +84,8 @@ def bring_window_to_front(widget: QWidget) -> None:
             else:
                 user32.ShowWindow(hwnd, SW_SHOW)
 
-            # Attach to current foreground thread briefly to grant focus permission
+            # Attach to current foreground thread + synthesize harmless VK_MENU keyup
+            # so Windows 10/11 permits SetForegroundWindow without taskbar flashing!
             fg_hwnd = user32.GetForegroundWindow()
             cur_tid = kernel32.GetCurrentThreadId()
             fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
@@ -92,12 +93,13 @@ def bring_window_to_front(widget: QWidget) -> None:
             if fg_tid and fg_tid != cur_tid:
                 attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
 
+            VK_MENU = 0x12
+            KEYEVENTF_KEYUP = 0x0002
             try:
+                if (user32.GetAsyncKeyState(VK_MENU) & 0x8000) == 0:
+                    user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
                 user32.SetWindowPos(
                     hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
-                )
-                user32.SetWindowPos(
-                    hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
                 )
                 user32.BringWindowToTop(hwnd)
                 user32.SetForegroundWindow(hwnd)
@@ -105,6 +107,23 @@ def bring_window_to_front(widget: QWidget) -> None:
             finally:
                 if attached:
                     user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+            def _release_topmost() -> None:
+                try:
+                    if widget.isVisible():
+                        user32.SetWindowPos(
+                            int(widget.winId()),
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                        )
+                except Exception:
+                    pass
+
+            QTimer.singleShot(350, _release_topmost)
             return
         except Exception:
             pass

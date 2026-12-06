@@ -83,13 +83,7 @@ def sync_browser_extension_files() -> Path:
                 src_f = Path(root) / fname
                 dst_f = target_root / fname
                 try:
-                    # Copy if missing or changed size/mtime
-                    if (
-                        not dst_f.exists()
-                        or dst_f.stat().st_size != src_f.stat().st_size
-                        or int(dst_f.stat().st_mtime) != int(src_f.stat().st_mtime)
-                    ):
-                        shutil.copy2(src_f, dst_f)
+                    shutil.copy2(src_f, dst_f)
                 except Exception:
                     try:
                         shutil.copyfile(src_f, dst_f)

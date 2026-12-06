@@ -12,6 +12,11 @@ const activeCount = document.getElementById("activeCount");
 const totalSpeed = document.getElementById("totalSpeed");
 const grabVideoBtn = document.getElementById("grabVideoBtn");
 const feedback = document.getElementById("feedback");
+const extTitle = document.getElementById("extTitle");
+
+if (extTitle && chrome.runtime && chrome.runtime.getManifest) {
+  extTitle.textContent = `TurboIDM v${chrome.runtime.getManifest().version}`;
+}
 
 const DEFAULTS = {
   enabled: true,
