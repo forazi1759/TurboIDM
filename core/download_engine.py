@@ -161,7 +161,11 @@ class SegmentedDownloadWorker:
             self._thread.join(timeout=timeout)
 
     def _build_request_kwargs(self, extra_headers: Optional[dict] = None) -> dict:
-        headers = dict(self.item.headers or {})
+        headers = {
+            k: v
+            for k, v in (self.item.headers or {}).items()
+            if v and not k.lower().startswith("x-turboidm-")
+        }
         ua = self.config.get("user_agent", "")
         if ua and not any(k.lower() == "user-agent" for k in headers):
             headers["User-Agent"] = ua

@@ -170,12 +170,73 @@ function parseHlsPlaylistText(text, baseUrl) {
   return { isMaster, variants, durationSec: Math.round(durationSec) };
 }
 
+async function prefetchTeraBoxStreamingVariants(tabId, baseStreamUrl, referer, origin) {
+  try {
+    const parsedBase = new URL(baseStreamUrl);
+    if (!isTeraBoxUrl(baseStreamUrl) || !/\/share\/streaming/i.test(parsedBase.pathname)) return;
+    const origType = parsedBase.searchParams.get("type") || "";
+    const types = ["M3U8_AUTO_1080", "M3U8_AUTO_720", "M3U8_AUTO_480", "M3U8_AUTO_360"];
+
+    await Promise.all(
+      types.map(async (mType) => {
+        if (mType === origType) return;
+        const u = new URL(baseStreamUrl);
+        u.searchParams.set("type", mType);
+        if (!u.searchParams.has("preview")) u.searchParams.set("preview", "0");
+        if (!u.searchParams.has("freevip")) u.searchParams.set("freevip", "1");
+        const vUrl = u.toString();
+
+        const tabMap = genericMediaByTab.get(tabId);
+        if (!tabMap) return;
+        const prev = tabMap.get(vUrl);
+        if (prev && prev.rawM3u8) return;
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3800);
+        try {
+          const resp = await fetch(vUrl, {
+            method: "GET",
+            credentials: "include",
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+          if (!resp.ok) return;
+          const text = await resp.text();
+          if (!text || text.length > 320 * 1024 || !text.trimStart().startsWith("#EXTM3U")) return;
+          const pl = parseHlsPlaylistText(text, vUrl);
+          if (!pl || !pl.durationSec) return;
+
+          const mapNow = genericMediaByTab.get(tabId);
+          if (!mapNow) return;
+          mapNow.set(vUrl, {
+            url: vUrl,
+            ext: "m3u8",
+            kind: "hls",
+            size: 0,
+            contentType: "application/vnd.apple.mpegurl",
+            referer: referer || "",
+            origin: origin || "",
+            isMaster: false,
+            variants: [],
+            durationSec: pl.durationSec || 0,
+            guessedHeight: guessHeightFromUrl(vUrl),
+            rawM3u8: text,
+            ts: Date.now()
+          });
+        } catch (_) {
+          clearTimeout(timer);
+        }
+      })
+    );
+  } catch (_) {}
+}
+
 async function fetchAndParseHlsInChrome(tabId, m3u8Url) {
   if (!m3u8Url || hlsParseInFlight.has(m3u8Url)) return;
   hlsParseInFlight.add(m3u8Url);
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
+    const timer = setTimeout(() => controller.abort(), 4500);
     const resp = await fetch(m3u8Url, {
       method: "GET",
       credentials: "include",
@@ -197,8 +258,16 @@ async function fetchAndParseHlsInChrome(tabId, m3u8Url) {
     existing.variants = parsed.variants || [];
     existing.durationSec = parsed.durationSec || 0;
     existing.guessedHeight = guessHeightFromUrl(m3u8Url);
+    if (text.length <= 320 * 1024) {
+      existing.rawM3u8 = text;
+    }
     existing.ts = Date.now();
     notifyTopFrameMedia(tabId, true);
+
+    // On TeraBox `/share/streaming`, prefetch 1080p/720p/480p/360p playlists over Chrome's live HTTP/2 connection!
+    if (isTeraBoxUrl(m3u8Url) && /\/share\/streaming/i.test(m3u8Url)) {
+      prefetchTeraBoxStreamingVariants(tabId, m3u8Url, existing.referer, existing.origin);
+    }
   } catch (_) {
     // Ignore CORS/network errors — fallback stays intact
   } finally {
@@ -207,7 +276,7 @@ async function fetchAndParseHlsInChrome(tabId, m3u8Url) {
 }
 
 const TERABOX_HOST_RE =
-  /(?:^|\.)(?:terabox|teraboxapp|1024terabox|1024tera|freeterabox|4funbox|mirrobox|nephobox|momerybox|tibibox|gibibox|pebibox|teraboxlink|teraboxshare|terasharelink|terasharefile|terafileshare|dubox|bestclouddrive)\.[a-z]+$|fancybox\.in$/i;
+  /(?:^|\.)(?:terabox|teraboxapp|1024terabox|1024tera|1024box|1024-terabox|tera1024box|freeterabox|teraboxfree|teraboxlite|4funbox|mirrobox|nephobox|momerybox|tibibox|gibibox|pebibox|teraboxlink|teraboxshare|terasharelink|terasharefile|terafileshare|dubox|bestclouddrive)\.[a-z]+$|fancybox\.in$/i;
 
 function isTeraBoxUrl(urlStr) {
   try {
@@ -336,11 +405,12 @@ function recordGenericMedia(tabId, info) {
     variants: (existing && existing.variants) || [],
     durationSec: (existing && existing.durationSec) || 0,
     guessedHeight: guessHeightFromUrl(mediaUrl),
+    rawM3u8: (existing && existing.rawM3u8) || "",
     ts: Date.now()
   };
   tabMap.set(mediaUrl, merged);
-  // Keep newest 14 distinct media streams per tab
-  if (tabMap.size > 14) {
+  // Keep newest 16 distinct media streams per tab
+  if (tabMap.size > 16) {
     const oldestKey = tabMap.keys().next().value;
     if (oldestKey) tabMap.delete(oldestKey);
   }
@@ -372,7 +442,7 @@ function getGenericMediaForTab(tabId) {
       (x.kind === "direct" && x.size > 0 ? 4 : x.kind === "hls" || x.kind === "dash" ? 3 : 2);
     return score(b) - score(a) || b.size - a.size || b.ts - a.ts;
   });
-  return list.slice(0, 10);
+  return list.slice(0, 12);
 }
 
 function getIframeVideosForTab(tabId) {
@@ -580,23 +650,20 @@ async function getCookieHeaderForUrl(url) {
     for (const c of cookies) {
       if (c && c.name) map.set(c.name, c.value);
     }
-    // TeraBox users often log in on terabox.com / 1024terabox.com while opening a share on dm.terabox.app!
-    // Carry across `ndus` / `TSID` / `lang` / `browserid` cookies from sibling TeraBox mirrors if missing.
+    // TeraBox users often log in on terabox.com / 1024terabox.com / freeterabox.com while opening a share on dm.terabox.app!
+    // Harvest `ndus`, `TSID`, `browserid`, `csrfToken` across ANY TeraBox mirror in Chrome's cookie jar.
     if (isTeraBoxUrl(url) && !map.has("ndus")) {
-      const mirrorUrls = [
-        "https://www.terabox.com/",
-        "https://www.terabox.app/",
-        "https://www.1024terabox.com/"
-      ];
-      for (const mUrl of mirrorUrls) {
+      for (const ckName of ["ndus", "TSID", "browserid", "csrfToken", "lang"]) {
+        if (map.has(ckName)) continue;
         try {
-          const extra = await chrome.cookies.getAll({ url: mUrl });
-          for (const ec of extra) {
-            if (ec && ec.name && !map.has(ec.name)) {
-              map.set(ec.name, ec.value);
+          const allMatches = await chrome.cookies.getAll({ name: ckName });
+          for (const ec of allMatches) {
+            const dom = String((ec && ec.domain) || "").replace(/^\.+/, "");
+            if (ec && ec.value && TERABOX_HOST_RE.test(dom)) {
+              map.set(ckName, ec.value);
+              break;
             }
           }
-          if (map.has("ndus")) break;
         } catch (_) {}
       }
     }

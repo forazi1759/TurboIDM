@@ -44,6 +44,8 @@ def _run_pyinstaller(root: Path, mode: str) -> int:
         f"{root / 'browser_extension'}{sep}browser_extension",
         "--hidden-import",
         "yt_dlp",
+        "--hidden-import",
+        "_cffi_backend",
     ]
 
     version_file = root / "installer" / "version_info.txt"

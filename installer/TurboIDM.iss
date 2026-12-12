@@ -8,7 +8,7 @@
 ; ============================================================================
 
 #define MyAppName "TurboIDM"
-#define MyAppVersion "6.42.4"
+#define MyAppVersion "6.42.6"
 #define MyAppPublisher "MD. ZIHAD"
 #define MyAppExeName "TurboIDM.exe"
 
@@ -66,3 +66,15 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 ; Automatically launch TurboIDM right after install & trigger automatic Browser Extension setup popup + browser guide!
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run"; Description: "Launch {#MyAppName} and open Browser Extension Setup"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  { Ensure any minimized system-tray TurboIDM instance is cleanly terminated before overwriting files & binding port 26143 }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM TurboIDM.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM TurboIDM-Portable.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+  Result := '';
+end;

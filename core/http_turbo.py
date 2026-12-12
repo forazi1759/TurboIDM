@@ -78,16 +78,45 @@ def create_turbo_session(
     return session
 
 
-def iter_raw_chunks(resp: requests.Response, chunk_size: int = STREAM_READ_CHUNK):
-    """Yield large raw bytes chunks directly from urllib3 without requests gzip/generator overhead."""
-    raw = resp.raw
-    if raw is not None and hasattr(raw, "read"):
-        while True:
-            data = raw.read(chunk_size)
-            if not data:
-                break
-            yield data
+def iter_raw_chunks(resp, chunk_size: int = STREAM_READ_CHUNK):
+    """Yield raw bytes chunks immediately on arrival without 256 KB blocking stalls.
+
+    Works seamlessly with both `requests.Response` (`raw.read1(chunk_size)`) and
+    `curl_cffi.requests.Response` (`resp.iter_content()` libcurl callback queue).
+    """
+    raw = getattr(resp, "raw", None)
+    if raw is None:
+        # `curl_cffi` streaming response (`stream=True` / `session.stream(...)`)
+        for chunk in resp.iter_content():
+            if chunk:
+                yield chunk
+        return
+
+    content_enc = (resp.headers.get("Content-Encoding") or "").strip().lower()
+    is_identity = content_enc in ("", "identity")
+
+    if is_identity:
+        if hasattr(raw, "read1"):
+            while True:
+                data = raw.read1(chunk_size)
+                if not data:
+                    break
+                yield data
+            return
+        if hasattr(raw, "read"):
+            step = min(chunk_size, 65536)
+            while True:
+                data = raw.read(step)
+                if not data:
+                    break
+                yield data
+            return
+
+    if hasattr(raw, "stream"):
+        for chunk in raw.stream(min(chunk_size, 65536), decode_content=True):
+            if chunk:
+                yield chunk
     else:
-        for chunk in resp.iter_content(chunk_size=chunk_size):
+        for chunk in resp.iter_content(chunk_size=min(chunk_size, 65536)):
             if chunk:
                 yield chunk

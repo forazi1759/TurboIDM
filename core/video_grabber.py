@@ -15,6 +15,8 @@ Key improvements:
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
 import shutil
@@ -41,8 +43,14 @@ from core.http_turbo import (
 )
 from core.models import DownloadItem, DownloadStatus, SegmentState
 from core.terabox_extractor import (
+    CFFI_HTTP_V1_1,
+    HAS_CURL_CFFI,
+    cffi_requests,
     extract_terabox_info,
+    extract_terabox_surl,
+    get_cached_hls_playlist,
     is_hls_like_url,
+    is_terabox_cdn_url,
     is_terabox_url,
     parse_hls_playlist,
     probe_hls_playlist_and_size,
@@ -174,6 +182,17 @@ def normalize_video_page_url(url: str) -> str:
                 qs.pop("s", None)
             parsed = parsed._replace(path=new_path, query=urlencode(qs, doseq=True))
             return urlunparse(parsed)
+
+        # Strip transient TeraBox cache-buster query params (`clearCache=1`, etc.) on share pages
+        if is_terabox_url(clean) and "/share/streaming" not in parsed.path.lower():
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            changed_tb = False
+            for noisy_tb in ("clearCache", "clearcache", "_", "from"):
+                if noisy_tb in qs:
+                    qs.pop(noisy_tb, None)
+                    changed_tb = True
+            if changed_tb:
+                return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
     except Exception:
         pass
     return clean
@@ -447,11 +466,28 @@ _CACHE_TTL_SECONDS = 600.0  # 10 min (YouTube URLs stay valid ~6 hours)
 
 
 def get_cached_video_info(url: str) -> Optional[VideoInfo]:
-    clean_url = url.strip()
+    raw_u = (url or "").strip()
+    norm_u = normalize_video_page_url(raw_u)
+    is_tb = is_terabox_url(norm_u)
+    ttl = 240.0 if is_tb else _CACHE_TTL_SECONDS
+    now = time.monotonic()
     with _CACHE_LOCK:
-        entry = _FORMAT_CACHE.get(clean_url)
-        if entry and (time.monotonic() - entry[0]) <= _CACHE_TTL_SECONDS and not entry[1].error:
-            return entry[1]
+        for cand in (norm_u, raw_u):
+            entry = _FORMAT_CACHE.get(cand)
+            if entry and (now - entry[0]) <= ttl and not entry[1].error:
+                return entry[1]
+        if is_tb:
+            target_surl = extract_terabox_surl(norm_u)
+            if target_surl:
+                best_ts = -1.0
+                best_info: Optional[VideoInfo] = None
+                for k, (ts, info_obj) in _FORMAT_CACHE.items():
+                    if (now - ts) <= ttl and not info_obj.error and ts > best_ts:
+                        if extract_terabox_surl(k) == target_surl:
+                            best_ts = ts
+                            best_info = info_obj
+                if best_info is not None:
+                    return best_info
     return None
 
 
@@ -905,6 +941,7 @@ class VideoDownloadWorker:
     RANGE_BURST_BYTES = 6 * 1024 * 1024  # 6 MB Keep-Alive bursts for generic CDNs
     YT_RANGE_BURST_BYTES = 10 * 1024 * 1024  # 10 MB `&range=` bursts matching Chrome/Real IDM on YouTube GGC!
     YT_MAX_CONNECTIONS = 8  # Real IDM's 8-conn sweet spot on googlevideo.com (avoids 16-socket per-IP throttle)
+    TB_MAX_CONNECTIONS = 8  # 8 dedicated Chrome-TLS sockets striped across TeraBox CDN mirrors (avoids 16-SYN tarpit)
     MIN_SEGMENT_SIZE = 256 * 1024
     MIN_STEAL_REMAINING = 2 * 1024 * 1024  # Split slow video segments when >= 2 MB remains
 
@@ -1058,16 +1095,82 @@ class VideoDownloadWorker:
 
             has_dash_audio = bool(self.item.direct_audio_url)
             ffmpeg_exe = get_ffmpeg_executable()
+
+            # Auto-rescue stalled TeraBox `terabox_dlink_*` items (e.g. queued from v6.42.4/v6.42.5)
+            # onto either verified complete `/share/streaming` HLS OR Multi-Mirror Chrome-TLS CDN pool!
+            has_mirror_pool = bool((self.item.headers or {}).get("X-TurboIDM-Mirror-Pool"))
+            if (
+                is_terabox_url(self.item.url)
+                and not is_hls_like_url(self.item.direct_video_url or "")
+                and (self.item.yt_format_id or "").startswith("terabox_dlink_")
+                and (self.item.downloaded_size < 20 * 1024 * 1024 or not has_mirror_pool)
+            ):
+                ck = str((self.item.headers or {}).get("Cookie") or "")
+                ua = str((self.item.headers or {}).get("User-Agent") or "")
+                rescued_info = fetch_video_info_cached(
+                    self.item.url,
+                    self.config,
+                    force_refresh=True,
+                    chrome_cookies=ck,
+                    chrome_ua=ua,
+                )
+                hls_cands = [
+                    f for f in rescued_info.formats if is_hls_like_url(f.direct_url or "")
+                ]
+                dlink_cands = [
+                    f for f in rescued_info.formats if not is_hls_like_url(f.direct_url or "")
+                ]
+                if hls_cands and self.item.downloaded_size < 20 * 1024 * 1024:
+                    chosen_hls = hls_cands[0]
+                    self.item.yt_format_id = chosen_hls.format_id
+                    self.item.direct_video_url = chosen_hls.direct_url
+                    self.item.video_exact_size = chosen_hls.video_exact_size
+                    if chosen_hls.filesize > 0:
+                        self.item.total_size = chosen_hls.filesize
+                    if self.item.filename and not self.item.filename.lower().endswith(".mp4"):
+                        stem_r, _ = split_filename_ext(self.item.filename)
+                        if stem_r:
+                            self.item.filename = sanitize_filename(f"{stem_r}.mp4")
+                    if chosen_hls.http_headers:
+                        merged_h = dict(self.item.headers or {})
+                        merged_h.update(chosen_hls.http_headers)
+                        self.item.headers = merged_h
+                    shutil.rmtree(self.temp_folder, ignore_errors=True)
+                    self.item.segments = []
+                    self.item.downloaded_size = 0
+                elif dlink_cands:
+                    chosen_dl = dlink_cands[0]
+                    same_size = (
+                        self.item.video_exact_size > 0
+                        and chosen_dl.video_exact_size == self.item.video_exact_size
+                    )
+                    self.item.direct_video_url = chosen_dl.direct_url
+                    if chosen_dl.video_exact_size > 0:
+                        self.item.video_exact_size = chosen_dl.video_exact_size
+                        self.item.total_size = chosen_dl.video_exact_size
+                    if chosen_dl.http_headers:
+                        merged_h = dict(self.item.headers or {})
+                        merged_h.update(chosen_dl.http_headers)
+                        self.item.headers = merged_h
+                    # If <16 MB was downloaded across 16 tarpitted connections, re-slice cleanly into 8 mirrors!
+                    if not same_size or (
+                        self.item.downloaded_size < 16 * 1024 * 1024
+                        and len(self.item.segments) > self.TB_MAX_CONNECTIONS
+                    ):
+                        shutil.rmtree(self.temp_folder, ignore_errors=True)
+                        self.item.segments = []
+                        self.item.downloaded_size = 0
+
             effective_stream_url = self.item.direct_video_url or self.item.url
 
             # Native Parallel HLS (.m3u8 / TeraBox `/share/streaming`) Engine!
             # Handles extensionless HLS URLs & signed `.ts` segments that yt-dlp cannot parse,
-            # downloading across up to 8 parallel connections + lossless FFmpeg MP4 muxing!
+            # downloading across up to 12 parallel connections + lossless FFmpeg MP4 muxing!
             if not has_dash_audio and is_hls_like_url(effective_stream_url):
                 hls_ok = self._run_native_hls_segmented(effective_stream_url, ffmpeg_exe)
                 if hls_ok or self._stop_event.is_set():
                     return
-                if HAS_YTDLP:
+                if HAS_YTDLP and not is_terabox_url(effective_stream_url):
                     self._fatal_error = ""
                     self._run_ytdlp_fallback(ffmpeg_exe)
                     return
@@ -1151,13 +1254,16 @@ class VideoDownloadWorker:
         self._speed_samples.append((time.monotonic(), self._sum_downloaded()))
         self.on_progress(self.item)
 
-        # Launch ALL connections simultaneously (video segments + audio segment!)
-        # When any fast connection (or the tiny audio segment) finishes, it dynamically
-        # steals half of the slowest remaining video segment just like Real IDM!
+        is_tb_direct = is_terabox_cdn_url(v_url or "") or is_terabox_url(self.item.url)
+
+        # Launch ALL connections (video segments + audio segment!)
+        # Stagger TeraBox direct connections slightly (`85ms`) so CDN firewall never SYN-tarpits sockets!
         threads: List[threading.Thread] = []
-        for seg in list(self.item.segments):
+        for idx_t, seg in enumerate(list(self.item.segments)):
             if seg.finished:
                 continue
+            if is_tb_direct and idx_t > 0 and not self._stop_event.is_set():
+                time.sleep(0.085)
             t = threading.Thread(
                 target=self._media_worker_loop,
                 args=(seg, v_url, a_url),
@@ -1251,6 +1357,8 @@ class VideoDownloadWorker:
             desired = max(1, min(32, int(self.item.num_connections or 8)))
             if is_googlevideo_url(self.item.direct_video_url or ""):
                 desired = min(desired, self.YT_MAX_CONNECTIONS)
+            elif is_terabox_cdn_url(self.item.direct_video_url or "") or is_terabox_url(self.item.url):
+                desired = min(desired, self.TB_MAX_CONNECTIONS)
             v_size = self.item.video_exact_size
             a_size = self.item.audio_exact_size if has_audio else 0
 
@@ -1294,20 +1402,53 @@ class VideoDownloadWorker:
 
             self.item.downloaded_size = 0
 
+    def _get_terabox_mirror_pool(self, stream_url: str) -> List[str]:
+        """Extract verified TeraBox CDN mirrors (`X-TurboIDM-Mirror-Pool`) for multi-mirror striping."""
+        raw_pool = str((self.item.headers or {}).get("X-TurboIDM-Mirror-Pool") or "").strip()
+        urls: List[str] = []
+        if raw_pool:
+            try:
+                parsed_pool = json.loads(raw_pool)
+                if isinstance(parsed_pool, list):
+                    for u in parsed_pool:
+                        if isinstance(u, str) and u.startswith(("http://", "https://")) and u not in urls:
+                            urls.append(u)
+            except Exception:
+                pass
+        if stream_url and stream_url not in urls:
+            urls.append(stream_url)
+        return urls
+
     def _media_worker_loop(self, initial_seg: SegmentState, v_url: str, a_url: str) -> None:
         """Download assigned segment, then dynamically steal work from slow video segments!"""
-        session = create_turbo_session(proxies=self.config.get_proxies(), pool_size=8)
+        proxies = self.config.get_proxies()
+        session = create_turbo_session(proxies=proxies, pool_size=8)
+        cffi_sess = None
+        is_tb = is_terabox_cdn_url(v_url or "") or is_terabox_url(self.item.url)
+        v_host = (urlparse(v_url or "").hostname or "").lower()
+        if is_tb and HAS_CURL_CFFI and v_host not in ("127.0.0.1", "localhost", "::1"):
+            try:
+                cffi_sess = cffi_requests.Session(impersonate="chrome")
+                if proxies:
+                    cffi_sess.proxies.update(proxies)
+            except Exception:
+                cffi_sess = None
         seg: Optional[SegmentState] = initial_seg
         try:
             while seg is not None and not self._stop_event.is_set():
                 target_url = a_url if seg.stream_role == "audio" else v_url
-                ok = self._download_media_segment(seg, target_url, session)
+                ok = self._download_media_segment(seg, target_url, session, cffi_sess=cffi_sess)
                 if not ok or self._stop_event.is_set():
                     return
                 # Fast connection (or finished audio thread) jumps in to help slow video segments!
                 seg = self._steal_video_work()
         finally:
             session.close()
+            if cffi_sess is not None:
+                try:
+                    cffi_sess.close()
+                except Exception:
+                    pass
 
     def _steal_video_work(self) -> Optional[SegmentState]:
         """Split the largest remaining active video segment in half so fast workers saturate the line."""
@@ -1347,15 +1488,31 @@ class VideoDownloadWorker:
             return new_seg
 
     def _download_media_segment(
-        self, seg: SegmentState, stream_url: str, session: requests.Session
+        self,
+        seg: SegmentState,
+        stream_url: str,
+        session: requests.Session,
+        cffi_sess=None,
     ) -> bool:
         max_retries = int(self.config.get("max_retries", 5))
         attempt = 0
+        mirror_rot = 0
         is_yt_cdn = is_googlevideo_url(stream_url)
         is_fb_cdn = "fbcdn.net" in (urlparse(stream_url).hostname or "").lower()
+        is_tb_cdn = not is_yt_cdn and not is_fb_cdn and (
+            is_terabox_cdn_url(stream_url)
+            or is_terabox_url(self.item.url)
+            or bool((self.item.headers or {}).get("X-TurboIDM-Mirror-Pool"))
+        )
+        tb_mirrors = self._get_terabox_mirror_pool(stream_url) if is_tb_cdn else [stream_url]
         use_yt_query_range = is_yt_cdn
         burst_size = self.YT_RANGE_BURST_BYTES if is_yt_cdn else self.RANGE_BURST_BYTES
-        base_headers = dict(self.item.headers or {})
+        # Never forward internal `X-TurboIDM-*` metadata headers to external CDNs!
+        base_headers = {
+            k: v
+            for k, v in (self.item.headers or {}).items()
+            if v and not k.lower().startswith("x-turboidm-")
+        }
         if is_fb_cdn:
             # fbcdn.net authenticates via signed query params; cross-domain facebook.com cookies can cause 400/403
             base_headers.pop("Cookie", None)
@@ -1368,6 +1525,50 @@ class VideoDownloadWorker:
         if is_yt_cdn:
             base_headers.setdefault("Origin", "https://www.youtube.com")
             base_headers.setdefault("Referer", "https://www.youtube.com/")
+        elif is_tb_cdn:
+            base_headers.setdefault("Accept", "*/*")
+            base_headers.setdefault("Accept-Language", "en-US,en;q=0.9")
+            base_headers.setdefault("Sec-Fetch-Dest", "video")
+            base_headers.setdefault("Sec-Fetch-Mode", "no-cors")
+            base_headers.setdefault("Sec-Fetch-Site", "cross-site")
+
+        verify_ssl = bool(self.config.get("verify_ssl", True))
+        conn_timeout = int(self.config.get("connect_timeout", 20))
+
+        @contextlib.contextmanager
+        def _open_segment_response(url_to_fetch: str, hdrs_to_send: Dict[str, str]):
+            u_host = (urlparse(url_to_fetch).hostname or "").lower()
+            if (
+                is_tb_cdn
+                and cffi_sess is not None
+                and u_host not in ("127.0.0.1", "localhost", "::1")
+            ):
+                rc = cffi_sess.get(
+                    url_to_fetch,
+                    headers=hdrs_to_send,
+                    timeout=(min(8, conn_timeout), max(25, conn_timeout)),
+                    allow_redirects=True,
+                    stream=True,
+                    verify=verify_ssl,
+                    http_version=CFFI_HTTP_V1_1,  # Dedicated HTTP/1.1 TCP socket per worker!
+                )
+                try:
+                    yield rc
+                finally:
+                    try:
+                        rc.close()
+                    except Exception:
+                        pass
+            else:
+                with session.get(
+                    url_to_fetch,
+                    headers=hdrs_to_send,
+                    timeout=conn_timeout,
+                    verify=verify_ssl,
+                    allow_redirects=True,
+                    stream=True,
+                ) as rs:
+                    yield rs
 
         while not self._stop_event.is_set():
             with self._lock:
@@ -1377,7 +1578,11 @@ class VideoDownloadWorker:
                     seg.speed = 0.0
                     return True
                 range_start = seg.start_byte + seg.downloaded
-                range_end = min(seg.end_byte, range_start + burst_size - 1)
+                # TeraBox storage edges throttle frequent Range handshakes; stream full segment continuously!
+                if is_tb_cdn:
+                    range_end = seg.end_byte
+                else:
+                    range_end = min(seg.end_byte, range_start + burst_size - 1)
 
             try:
                 if seg.downloaded == 0:
@@ -1390,24 +1595,30 @@ class VideoDownloadWorker:
                     # (NO HTTP Range header -> hits local ISP GGC edge cache at full line speed!)
                     req_url = build_googlevideo_range_url(stream_url, range_start, range_end)
                     req_headers.pop("Range", None)
+                elif is_tb_cdn:
+                    req_url = tb_mirrors[(seg.index + mirror_rot) % len(tb_mirrors)]
+                    tb_host = (urlparse(req_url).hostname or "").lower()
+                    if any(m in tb_host for m in ("1024tera.", "freeterabox.", "ddata.", "baidupcs.")):
+                        req_headers.pop("Cookie", None)
+                        req_headers.pop("cookie", None)
+                    req_headers["Range"] = f"bytes={range_start}-{range_end}"
                 else:
                     req_url = stream_url
                     req_headers["Range"] = f"bytes={range_start}-{range_end}"
 
-                with session.get(
-                    req_url,
-                    headers=req_headers,
-                    timeout=int(self.config.get("connect_timeout", 20)),
-                    verify=bool(self.config.get("verify_ssl", True)),
-                    allow_redirects=True,
-                    stream=True,
-                ) as resp:
+                rotated_for_speed = False
+                with _open_segment_response(req_url, req_headers) as resp:
                     if resp.status_code in (400, 403) and use_yt_query_range:
                         # Seamlessly retry with standard HTTP Range header before failing
                         use_yt_query_range = False
                         continue
 
-                    if resp.status_code in (403, 410):
+                    if is_tb_cdn and resp.status_code in (403, 404, 429, 502, 503, 504) and len(tb_mirrors) > 1:
+                        mirror_rot += 1
+                        if mirror_rot <= len(tb_mirrors):
+                            continue
+
+                    if resp.status_code in (403, 410) and not is_tb_cdn:
                         # Expired or restricted YouTube CDN URL -> trigger seamless yt-dlp fallback
                         with self._lock:
                             if self._sum_downloaded() == 0:
@@ -1420,6 +1631,9 @@ class VideoDownloadWorker:
                         raise RuntimeError(f"HTTP {resp.status_code}")
 
                     if not use_yt_query_range and range_start > 0 and resp.status_code == 200:
+                        if is_tb_cdn and len(tb_mirrors) > 1 and mirror_rot < len(tb_mirrors):
+                            mirror_rot += 1
+                            continue
                         # Server ignored HTTP Range header and sent byte 0 -> switch to yt-dlp fallback cleanly
                         with self._lock:
                             self._need_ytdlp_fallback = True
@@ -1475,15 +1689,20 @@ class VideoDownloadWorker:
                                 seg.speed = inst if seg.speed <= 0 else (seg.speed * 0.4 + inst * 0.6)
                                 tick_bytes = 0
                                 last_tick = now
-                                # Watchdog: if this socket is heavily throttled while unlimited, recycle socket!
+                                # Watchdog: rotate to another verified CDN mirror if current edge crawls!
                                 if (
                                     self.global_limiter.rate_bps <= 0
                                     and self.local_limiter.rate_bps <= 0
-                                    and seg.speed < 25 * 1024
-                                    and self.item.speed > 300 * 1024
+                                    and (
+                                        (seg.speed < 25 * 1024 and self.item.speed > 300 * 1024)
+                                        or (is_tb_cdn and len(tb_mirrors) > 1 and seg.speed < 55 * 1024)
+                                    )
                                 ):
                                     slow_streak += 1
-                                    if slow_streak >= 22:  # ~4.5s crawling on a throttled CDN socket
+                                    if slow_streak >= 18:  # ~3.6s crawling on a throttled CDN socket
+                                        if is_tb_cdn and len(tb_mirrors) > 1:
+                                            mirror_rot += 1
+                                            rotated_for_speed = True
                                         break
                                 else:
                                     slow_streak = 0
@@ -1496,6 +1715,8 @@ class VideoDownloadWorker:
                                     seg.speed = 0.0
                                     return True
 
+                    if rotated_for_speed:
+                        continue
                     if burst_received == 0:
                         raise RuntimeError("Empty chunk burst from server")
                     # Loop immediately for next Keep-Alive burst (10 MB YouTube / 6 MB generic)
@@ -1505,6 +1726,8 @@ class VideoDownloadWorker:
                     seg.status = "Paused"
                     seg.speed = 0.0
                     return False
+                if is_tb_cdn and len(tb_mirrors) > 1:
+                    mirror_rot += 1
                 attempt += 1
                 if attempt > max_retries:
                     seg.status = f"Error: {str(exc)[:30]}"
@@ -1739,20 +1962,39 @@ class VideoDownloadWorker:
         except Exception:
             return False
 
+    @staticmethod
+    def _strip_disguised_ts_header(data: bytes) -> bytes:
+        """Strip fake PNG/JPEG/GIF/BMP prefixes some HLS CDNs prepend before 188-byte `0x47` TS packets."""
+        if len(data) < 564 or data[0] == 0x47:
+            return data
+        if not data[:8].startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF8", b"BM")):
+            return data
+        limit = min(len(data) - 376, 2048)
+        for off in range(1, limit):
+            if data[off] == 0x47 and data[off + 188] == 0x47 and data[off + 376] == 0x47:
+                return data[off:]
+        return data
+
     def _run_native_hls_segmented(
         self, hls_url: str, ffmpeg_exe: Optional[str]
     ) -> bool:
         """Native IDM-grade Parallel HLS (`.m3u8` / TeraBox `/share/streaming`) Downloader.
 
+        - Starts in <50ms from cached playlist (no slow `.ts` probing before worker launch!).
         - Supports extensionless HLS endpoints (like `dm.terabox.app/share/streaming?...`)
-          where `yt-dlp` fails due to missing `.m3u8` suffix or `application/octet-stream`.
-        - Downloads `.ts` / `.m4s` segments across up to 8 parallel connections with full
-          Pause & Resume persistence on disk (`hls_parts/seg_XXXXX.ts`).
-        - Losslessly remuxes joined segments into fast-start `.mp4` via FFmpeg `-c copy`.
+          and AES-128 encrypted HLS streams (`#EXT-X-KEY:METHOD=AES-128`).
+        - Downloads `.ts` / `.m4s` segments across up to 12 persistent Keep-Alive connections
+          with full Pause & Resume persistence (`hls_parts/seg_XXXXX.ts`) and automatic
+          `curl_cffi` Chrome-TLS fallback if a CDN resets OpenSSL sockets.
+        - Losslessly remuxes segments into fast-start `.mp4` via FFmpeg `-c copy`.
         """
         raw_hdrs = dict(self.item.headers or {})
         source_page = raw_hdrs.pop("X-TurboIDM-Source-Page", "")
-        hdrs = {k: v for k, v in raw_hdrs.items() if v}
+        hdrs = {
+            k: v
+            for k, v in raw_hdrs.items()
+            if v and not k.lower().startswith("x-turboidm-")
+        }
         hdrs.setdefault(
             "User-Agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1767,20 +2009,33 @@ class VideoDownloadWorker:
                 pref_h = int(mh.group(1))
                 break
 
-        probed_sz, is_exact_sz, playlist, resolved_m3u8_url = probe_hls_playlist_and_size(
-            hls_url,
-            headers=hdrs,
-            proxies=proxies,
-            preferred_height=pref_h,
-            timeout=10,
-            sample_segments=(self.item.total_size <= 0),
-        )
+        # 0ms Instant Cache Hit if already parsed during format dropdown discovery!
+        cached_pl = get_cached_hls_playlist(hls_url)
+        if cached_pl is not None:
+            probed_sz, is_exact_sz, playlist, resolved_m3u8_url = cached_pl
+        else:
+            probed_sz, is_exact_sz, playlist, resolved_m3u8_url = probe_hls_playlist_and_size(
+                hls_url,
+                headers=hdrs,
+                proxies=proxies,
+                preferred_height=pref_h,
+                timeout=7,
+                sample_segments=False,  # Never delay worker launch with synchronous `.ts` probes!
+            )
+
         if not playlist or not playlist.segments:
             return False
-        # Delegate dual-track separate-audio HLS or encrypted HLS to yt-dlp when available
+        # Delegate dual-track separate-audio HLS to yt-dlp when available
         if playlist.has_separate_audio:
             return False
-        if any(s.key_method not in ("NONE", "") for s in playlist.segments):
+
+        has_aes128 = any(s.key_method == "AES-128" and s.key_uri for s in playlist.segments)
+        has_unsupported_drm = any(
+            s.key_method not in ("NONE", "", "AES-128") for s in playlist.segments
+        )
+        if has_unsupported_drm:
+            return False
+        if has_aes128 and not ffmpeg_exe:
             return False
 
         segments_list = list(playlist.segments)
@@ -1799,10 +2054,26 @@ class VideoDownloadWorker:
         init_map_path = hls_dir / "init_map.bin"
         if playlist.init_map_url and not init_map_path.exists():
             r_init = requests.get(
-                playlist.init_map_url, headers=hdrs, proxies=proxies, timeout=12
+                playlist.init_map_url, headers=hdrs, proxies=proxies, timeout=(4, 10)
             )
             if r_init.status_code < 400 and r_init.content:
                 init_map_path.write_bytes(r_init.content)
+
+        # Download AES-128 decryption key(s) once if playlist uses `#EXT-X-KEY:METHOD=AES-128`
+        local_key_map: Dict[str, Path] = {}
+        if has_aes128:
+            unique_keys: List[str] = []
+            for s_obj in segments_list:
+                if s_obj.key_method == "AES-128" and s_obj.key_uri and s_obj.key_uri not in unique_keys:
+                    unique_keys.append(s_obj.key_uri)
+            for k_idx, k_uri in enumerate(unique_keys):
+                k_file = hls_dir / f"aes_key_{k_idx}.bin"
+                if not (k_file.exists() and k_file.stat().st_size > 0):
+                    rk = requests.get(k_uri, headers=hdrs, proxies=proxies, timeout=(4, 10))
+                    if rk.status_code >= 400 or not rk.content:
+                        return False
+                    k_file.write_bytes(rk.content)
+                local_key_map[k_uri] = k_file
 
         # Reconcile already-completed `.ts` segments on disk for instant Pause & Resume!
         completed_flags = [False] * total_segs
@@ -1815,15 +2086,22 @@ class VideoDownloadWorker:
                 completed_bytes += done_file.stat().st_size
                 completed_count += 1
 
-        worker_count = max(1, min(8, int(self.item.num_connections or 8), total_segs))
-        per_worker_span = max(1, (self.item.total_size or (total_segs * 512 * 1024)) // worker_count)
+        req_conns = int(self.item.num_connections or 10)
+        worker_count = max(1, min(12, max(8, req_conns) if total_segs >= 8 else req_conns, total_segs))
+        est_total_initial = max(
+            self.item.total_size,
+            completed_bytes + 1,
+            total_segs * 512 * 1024,
+        )
+        per_worker_span = max(65536, est_total_initial // worker_count)
+        pre_done_per_worker = completed_bytes // worker_count
         self.item.resume_capable = True
         self.item.segments = [
             SegmentState(
                 index=w,
                 start_byte=w * per_worker_span,
                 end_byte=((w + 1) * per_worker_span) - 1,
-                downloaded=0,
+                downloaded=pre_done_per_worker,
                 status="Connecting...",
             )
             for w in range(worker_count)
@@ -1837,6 +2115,8 @@ class VideoDownloadWorker:
         next_idx = 0
         refresh_lock = threading.Lock()
         refreshed_once = False
+        prefer_strip_cdn_cookie = False
+        prefer_cffi_tls = is_terabox_url(hls_url) or is_terabox_url(source_page)
 
         def _claim_next_segment() -> Optional[int]:
             nonlocal next_idx
@@ -1873,7 +2153,7 @@ class VideoDownloadWorker:
                     headers=hdrs,
                     proxies=proxies,
                     preferred_height=pref_h,
-                    timeout=9,
+                    timeout=7,
                     sample_segments=False,
                 )
                 if new_pl and len(new_pl.segments) == total_segs:
@@ -1884,12 +2164,13 @@ class VideoDownloadWorker:
                 return False
 
         def _worker_fn(slot: SegmentState) -> None:
-            nonlocal completed_bytes, completed_count
+            nonlocal completed_bytes, completed_count, prefer_strip_cdn_cookie, prefer_cffi_tls
             verify_ssl = bool(self.config.get("verify_ssl", True))
             sess = create_turbo_session(
                 proxies=proxies,
-                pool_size=4,
+                pool_size=8,
             )
+            cffi_sess = None
             try:
                 while not self._stop_event.is_set():
                     seg_i = _claim_next_segment()
@@ -1897,11 +2178,14 @@ class VideoDownloadWorker:
                         slot.finished = True
                         slot.status = "Finished"
                         slot.speed = 0.0
+                        with self._lock:
+                            if slot.downloaded > 0:
+                                slot.end_byte = slot.start_byte + slot.downloaded - 1
                         return
 
                     part_file = hls_dir / f"seg_{seg_i:05d}.part"
                     done_file = hls_dir / f"seg_{seg_i:05d}.ts"
-                    slot.status = f"Segment {seg_i + 1}/{total_segs}"
+                    slot.status = f"Receiving data... ({seg_i + 1}/{total_segs})"
 
                     ok_seg = False
                     last_err_msg = ""
@@ -1915,8 +2199,9 @@ class VideoDownloadWorker:
                             seg_url = seg_obj.url
                         seg_host = (urlparse(seg_url).hostname or "").lower()
                         req_h = dict(hdrs)
-                        # On retry against external CDN hosts, strip foreign Cookie if rejected
-                        if attempt >= 1 and seg_host and seg_host != playlist_host:
+                        is_cross_host = bool(seg_host and seg_host != playlist_host)
+                        strip_ck_now = is_cross_host and (prefer_strip_cdn_cookie or attempt >= 1)
+                        if strip_ck_now:
                             req_h.pop("Cookie", None)
                             req_h.pop("cookie", None)
                         if seg_obj.byte_length > 0 and seg_obj.byte_offset is not None:
@@ -1924,53 +2209,171 @@ class VideoDownloadWorker:
                                 f"bytes={seg_obj.byte_offset}-{seg_obj.byte_offset + seg_obj.byte_length - 1}"
                             )
 
+                        seg_written = 0
                         try:
-                            t0 = time.monotonic()
-                            seg_written = 0
+                            last_tick = time.monotonic()
+                            tick_bytes = 0
                             first_chunk_checked = False
-                            with sess.get(
-                                seg_url,
-                                headers=req_h,
-                                timeout=(10, 25),
-                                allow_redirects=True,
-                                stream=True,
-                                verify=verify_ssl,
-                            ) as resp:
-                                if resp.status_code in (401, 403):
-                                    if attempt == 1:
-                                        _refresh_segment_urls_if_needed()
-                                    raise RuntimeError(f"HTTP {resp.status_code}")
-                                if resp.status_code >= 400:
-                                    raise RuntimeError(f"HTTP {resp.status_code}")
+                            use_cffi_now = (
+                                HAS_CURL_CFFI
+                                and seg_host not in ("127.0.0.1", "localhost", "::1")
+                                and (prefer_cffi_tls or attempt >= 2)
+                            )
 
-                                with open(part_file, "wb", buffering=DISK_WRITE_BUFFER) as fh:
-                                    for chunk in iter_raw_chunks(resp, self.CHUNK_SIZE):
-                                        if self._stop_event.is_set():
-                                            slot.status = "Paused"
-                                            slot.speed = 0.0
-                                            return
-                                        if not chunk:
-                                            continue
-                                        if not first_chunk_checked:
-                                            first_chunk_checked = True
-                                            head_low = chunk[:48].lstrip().lower()
-                                            if head_low.startswith((b"<!doctype", b"<html", b'{"errno"')):
-                                                raise RuntimeError("CDN returned error page instead of TS media")
-                                        self.global_limiter.consume(len(chunk), self._stop_event)
-                                        self.local_limiter.consume(len(chunk), self._stop_event)
-                                        fh.write(chunk)
-                                        w_len = len(chunk)
-                                        seg_written += w_len
-                                        with self._lock:
-                                            completed_bytes += w_len
-                                            slot.downloaded = min(
-                                                slot.total_bytes, slot.downloaded + w_len
-                                            )
-                                        dt = max(0.05, time.monotonic() - t0)
-                                        slot.speed = seg_written / dt
+                            if use_cffi_now:
+                                if cffi_sess is None:
+                                    cffi_sess = cffi_requests.Session(impersonate="chrome")
+                                    if proxies:
+                                        cffi_sess.proxies.update(proxies)
+                                resp_c = cffi_sess.get(
+                                    seg_url,
+                                    headers=req_h,
+                                    timeout=(5, 14),
+                                    allow_redirects=True,
+                                    stream=True,
+                                    verify=verify_ssl,
+                                )
+                                try:
+                                    if resp_c.status_code in (401, 403):
+                                        if attempt == 1:
+                                            _refresh_segment_urls_if_needed()
+                                        raise RuntimeError(f"HTTP {resp_c.status_code}")
+                                    if resp_c.status_code >= 400:
+                                        raise RuntimeError(f"HTTP {resp_c.status_code}")
+                                    with open(part_file, "wb", buffering=DISK_WRITE_BUFFER) as fh:
+                                        for chunk in resp_c.iter_content():
+                                            if self._stop_event.is_set():
+                                                slot.status = "Paused"
+                                                slot.speed = 0.0
+                                                return
+                                            if not chunk:
+                                                continue
+                                            if not first_chunk_checked:
+                                                first_chunk_checked = True
+                                                head_low = chunk[:48].lstrip().lower()
+                                                if head_low.startswith(
+                                                    (b"<!doctype", b"<html", b'{"errno"')
+                                                ):
+                                                    raise RuntimeError(
+                                                        "CDN returned error page instead of TS media"
+                                                    )
+                                                if not has_aes128 and not playlist.init_map_url:
+                                                    chunk = self._strip_disguised_ts_header(chunk)
+                                            self.global_limiter.consume(len(chunk), self._stop_event)
+                                            self.local_limiter.consume(len(chunk), self._stop_event)
+                                            fh.write(chunk)
+                                            w_len = len(chunk)
+                                            seg_written += w_len
+                                            tick_bytes += w_len
+                                            now_t = time.monotonic()
+                                            dt_t = now_t - last_tick
+                                            if dt_t >= 0.18:
+                                                inst = tick_bytes / dt_t
+                                                slot.speed = (
+                                                    inst
+                                                    if slot.speed <= 0
+                                                    else (slot.speed * 0.35 + inst * 0.65)
+                                                )
+                                                tick_bytes = 0
+                                                last_tick = now_t
+                                            with self._lock:
+                                                completed_bytes += w_len
+                                                slot.downloaded += w_len
+                                                if slot.downloaded >= slot.total_bytes:
+                                                    rem_est = max(
+                                                        65536,
+                                                        (total_segs - completed_count)
+                                                        * max(65536, seg_written)
+                                                        // worker_count,
+                                                    )
+                                                    slot.end_byte = (
+                                                        slot.start_byte + slot.downloaded + rem_est
+                                                    )
+                                finally:
+                                    try:
+                                        resp_c.close()
+                                    except Exception:
+                                        pass
+                                if attempt >= 2:
+                                    prefer_cffi_tls = True
+                            else:
+                                with sess.get(
+                                    seg_url,
+                                    headers=req_h,
+                                    timeout=(5, 14),
+                                    allow_redirects=True,
+                                    stream=True,
+                                    verify=verify_ssl,
+                                ) as resp:
+                                    if resp.status_code in (401, 403):
+                                        if attempt == 1:
+                                            _refresh_segment_urls_if_needed()
+                                        raise RuntimeError(f"HTTP {resp.status_code}")
+                                    if resp.status_code >= 400:
+                                        raise RuntimeError(f"HTTP {resp.status_code}")
+
+                                    with open(part_file, "wb", buffering=DISK_WRITE_BUFFER) as fh:
+                                        for chunk in iter_raw_chunks(resp, self.CHUNK_SIZE):
+                                            if self._stop_event.is_set():
+                                                slot.status = "Paused"
+                                                slot.speed = 0.0
+                                                return
+                                            if not chunk:
+                                                continue
+                                            if not first_chunk_checked:
+                                                first_chunk_checked = True
+                                                head_low = chunk[:48].lstrip().lower()
+                                                if head_low.startswith(
+                                                    (b"<!doctype", b"<html", b'{"errno"')
+                                                ):
+                                                    raise RuntimeError(
+                                                        "CDN returned error page instead of TS media"
+                                                    )
+                                                if not has_aes128 and not playlist.init_map_url:
+                                                    chunk = self._strip_disguised_ts_header(chunk)
+                                            self.global_limiter.consume(len(chunk), self._stop_event)
+                                            self.local_limiter.consume(len(chunk), self._stop_event)
+                                            fh.write(chunk)
+                                            w_len = len(chunk)
+                                            seg_written += w_len
+                                            tick_bytes += w_len
+                                            now_t = time.monotonic()
+                                            dt_t = now_t - last_tick
+                                            if dt_t >= 0.18:
+                                                inst = tick_bytes / dt_t
+                                                slot.speed = (
+                                                    inst
+                                                    if slot.speed <= 0
+                                                    else (slot.speed * 0.35 + inst * 0.65)
+                                                )
+                                                tick_bytes = 0
+                                                last_tick = now_t
+                                            with self._lock:
+                                                completed_bytes += w_len
+                                                slot.downloaded += w_len
+                                                if slot.downloaded >= slot.total_bytes:
+                                                    rem_est = max(
+                                                        65536,
+                                                        (total_segs - completed_count)
+                                                        * max(65536, seg_written)
+                                                        // worker_count,
+                                                    )
+                                                    slot.end_byte = (
+                                                        slot.start_byte + slot.downloaded + rem_est
+                                                    )
 
                             if seg_written <= 0:
                                 raise RuntimeError("Empty HLS segment")
+                            if strip_ck_now and attempt >= 1:
+                                prefer_strip_cdn_cookie = True
+                            if tick_bytes > 0:
+                                dt_end = max(0.03, time.monotonic() - last_tick)
+                                inst_end = tick_bytes / dt_end
+                                slot.speed = (
+                                    inst_end
+                                    if slot.speed <= 0
+                                    else (slot.speed * 0.4 + inst_end * 0.6)
+                                )
                             os.replace(part_file, done_file)
                             with self._lock:
                                 completed_flags[seg_i] = True
@@ -1979,23 +2382,24 @@ class VideoDownloadWorker:
                                     dyn_est = int((completed_bytes / completed_count) * total_segs)
                                     if self.item.total_size <= 0:
                                         self.item.total_size = dyn_est
-                                    elif completed_bytes > int(self.item.total_size * 0.96):
+                                    elif completed_bytes > int(self.item.total_size * 0.94):
                                         self.item.total_size = max(dyn_est, completed_bytes)
+                                    elif completed_count >= min(12, total_segs // 3 + 2):
+                                        # Smoothly converge estimated total_size toward real byte rate
+                                        self.item.total_size = max(completed_bytes, dyn_est)
                             ok_seg = True
                             break
                         except Exception as exc:
                             last_err_msg = str(exc)
-                            # Roll back partial bytes from this failed segment attempt
+                            if seg_written > 0:
+                                with self._lock:
+                                    completed_bytes = max(0, completed_bytes - seg_written)
+                                    slot.downloaded = max(0, slot.downloaded - seg_written)
                             try:
-                                if part_file.exists():
-                                    p_sz = part_file.stat().st_size
-                                    if p_sz > 0:
-                                        with self._lock:
-                                            completed_bytes = max(0, completed_bytes - p_sz)
-                                    part_file.unlink(missing_ok=True)
+                                part_file.unlink(missing_ok=True)
                             except Exception:
                                 pass
-                            self._stop_event.wait(timeout=min(3.0, 0.4 * (2**attempt)))
+                            self._stop_event.wait(timeout=min(2.0, 0.25 * (2**attempt)))
 
                     if not ok_seg:
                         slot.status = f"Error: {last_err_msg[:26]}"
@@ -2010,6 +2414,11 @@ class VideoDownloadWorker:
                     sess.close()
                 except Exception:
                     pass
+                if cffi_sess is not None:
+                    try:
+                        cffi_sess.close()
+                    except Exception:
+                        pass
 
         threads = [
             threading.Thread(target=_worker_fn, args=(slot,), daemon=True)
@@ -2038,7 +2447,7 @@ class VideoDownloadWorker:
             else:
                 self.item.eta_seconds = -1.0
             self.on_progress(self.item)
-            time.sleep(0.25)
+            time.sleep(0.20)
 
         for t in threads:
             t.join()
@@ -2070,123 +2479,187 @@ class VideoDownloadWorker:
         self.item.filename = clean_name
         final_path = save_dir / clean_name
 
-        joined_ts = self.temp_folder / "joined_hls_stream.ts"
-        with open(joined_ts, "wb", buffering=REBUILD_COPY_CHUNK) as out_fh:
-            if init_map_path.exists():
-                out_fh.write(init_map_path.read_bytes())
-            for idx in range(total_segs):
-                seg_path = hls_dir / f"seg_{idx:05d}.ts"
-                with open(seg_path, "rb", buffering=REBUILD_COPY_CHUNK) as in_fh:
-                    while True:
-                        buf = in_fh.read(REBUILD_COPY_CHUNK)
-                        if not buf:
-                            break
-                        out_fh.write(buf)
-
         muxed_ok = False
-        if ffmpeg_exe and ext != ".ts":
-            creationflags = (
-                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-            )
-            mux_mp4 = self.temp_folder / f"hls_muxed{ext}"
-            ffmpeg_tiers = [
-                # Tier 1: Instant lossless stream copy with ADTS->ASC bitstream filter
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+        )
+
+        # Path A: AES-128 encrypted HLS -> write local manifest & decrypt+remux via FFmpeg
+        if has_aes128 and ffmpeg_exe:
+            local_m3u8 = hls_dir / "local_manifest.m3u8"
+            m_lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:15", "#EXT-X-MEDIA-SEQUENCE:0"]
+            if init_map_path.exists():
+                m_lines.append(f'#EXT-X-MAP:URI="{init_map_path.as_posix()}"')
+            last_k_tag = ""
+            for idx, s_obj in enumerate(segments_list):
+                if s_obj.key_method == "AES-128" and s_obj.key_uri in local_key_map:
+                    kp = local_key_map[s_obj.key_uri].as_posix()
+                    iv_part = f",IV=0x{s_obj.key_iv.hex()}" if s_obj.key_iv else ""
+                    k_tag = f'#EXT-X-KEY:METHOD=AES-128,URI="{kp}"{iv_part}'
+                else:
+                    k_tag = "#EXT-X-KEY:METHOD=NONE"
+                if k_tag != last_k_tag:
+                    m_lines.append(k_tag)
+                    last_k_tag = k_tag
+                m_lines.append(f"#EXTINF:{max(0.1, s_obj.duration):.3f},")
+                m_lines.append((hls_dir / f"seg_{idx:05d}.ts").as_posix())
+            m_lines.append("#EXT-X-ENDLIST")
+            local_m3u8.write_text("\n".join(m_lines) + "\n", encoding="utf-8")
+
+            mux_aes = self.temp_folder / f"hls_muxed{ext if ext != '.ts' else '.mp4'}"
+            proc_aes = subprocess.run(
                 [
                     ffmpeg_exe,
                     "-y",
                     "-loglevel",
                     "error",
+                    "-allowed_extensions",
+                    "ALL",
+                    "-protocol_whitelist",
+                    "file,crypto,data",
                     "-i",
-                    str(joined_ts),
+                    str(local_m3u8),
                     "-c",
                     "copy",
                     "-bsf:a",
                     "aac_adtstoasc",
                     "-movflags",
                     "+faststart",
-                    "-f",
-                    "mp4" if ext == ".mp4" else "matroska",
-                    str(mux_mp4),
+                    str(mux_aes),
                 ],
-                # Tier 2: Lossless stream copy without ADTS filter (MP3/fMP4 audio in HLS)
-                [
-                    ffmpeg_exe,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(joined_ts),
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                    str(mux_mp4),
-                ],
-                # Tier 3: Lossless video copy + AAC audio transcode for strict MP4 compatibility
-                [
-                    ffmpeg_exe,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(joined_ts),
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    "-movflags",
-                    "+faststart",
-                    "-f",
-                    "mp4",
-                    str(mux_mp4),
-                ],
-            ]
-            for cmd in ffmpeg_tiers:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=creationflags,
-                )
-                if proc.returncode == 0 and mux_mp4.exists() and mux_mp4.stat().st_size > 0:
-                    self._move_across_drives(mux_mp4, final_path)
-                    muxed_ok = True
-                    break
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+            if proc_aes.returncode == 0 and mux_aes.exists() and mux_aes.stat().st_size > 0:
+                if ext == ".ts":
+                    final_path = final_path.with_suffix(".mp4")
+                    self.item.filename = final_path.name
+                self._move_across_drives(mux_aes, final_path)
+                muxed_ok = True
 
-            if not muxed_ok:
-                mux_mkv = self.temp_folder / "hls_muxed.mkv"
-                proc_mkv = subprocess.run(
+        # Path B: Unencrypted MPEG-TS / fMP4 -> sequential join + 3-tier lossless FFmpeg MP4 mux
+        joined_ts = self.temp_folder / "joined_hls_stream.ts"
+        if not muxed_ok:
+            with open(joined_ts, "wb", buffering=REBUILD_COPY_CHUNK) as out_fh:
+                if init_map_path.exists():
+                    out_fh.write(init_map_path.read_bytes())
+                for idx in range(total_segs):
+                    seg_path = hls_dir / f"seg_{idx:05d}.ts"
+                    with open(seg_path, "rb", buffering=REBUILD_COPY_CHUNK) as in_fh:
+                        while True:
+                            buf = in_fh.read(REBUILD_COPY_CHUNK)
+                            if not buf:
+                                break
+                            out_fh.write(buf)
+
+            if ffmpeg_exe and ext != ".ts":
+                mux_mp4 = self.temp_folder / f"hls_muxed{ext}"
+                ffmpeg_tiers = [
+                    # Tier 1: Instant lossless stream copy with discontinuity tolerance + ADTS->ASC
                     [
                         ffmpeg_exe,
                         "-y",
                         "-loglevel",
                         "error",
+                        "-fflags",
+                        "+genpts+discardcorrupt",
                         "-i",
                         str(joined_ts),
                         "-c",
                         "copy",
+                        "-bsf:a",
+                        "aac_adtstoasc",
+                        "-movflags",
+                        "+faststart",
                         "-f",
-                        "matroska",
-                        str(mux_mkv),
+                        "mp4" if ext == ".mp4" else "matroska",
+                        str(mux_mp4),
                     ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=creationflags,
-                )
-                if proc_mkv.returncode == 0 and mux_mkv.exists() and mux_mkv.stat().st_size > 0:
-                    final_path = final_path.with_suffix(".mkv")
-                    self.item.filename = final_path.name
-                    self._move_across_drives(mux_mkv, final_path)
-                    muxed_ok = True
+                    # Tier 2: Lossless stream copy without ADTS filter (MP3/fMP4 audio in HLS)
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-fflags",
+                        "+genpts+discardcorrupt",
+                        "-i",
+                        str(joined_ts),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(mux_mp4),
+                    ],
+                    # Tier 3: Lossless video copy + AAC audio transcode for strict MP4 compatibility
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-fflags",
+                        "+genpts+discardcorrupt",
+                        "-i",
+                        str(joined_ts),
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-movflags",
+                        "+faststart",
+                        "-f",
+                        "mp4",
+                        str(mux_mp4),
+                    ],
+                ]
+                for cmd in ffmpeg_tiers:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=creationflags,
+                    )
+                    if proc.returncode == 0 and mux_mp4.exists() and mux_mp4.stat().st_size > 0:
+                        self._move_across_drives(mux_mp4, final_path)
+                        muxed_ok = True
+                        break
+
+                if not muxed_ok:
+                    mux_mkv = self.temp_folder / "hls_muxed.mkv"
+                    proc_mkv = subprocess.run(
+                        [
+                            ffmpeg_exe,
+                            "-y",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            str(joined_ts),
+                            "-c",
+                            "copy",
+                            "-f",
+                            "matroska",
+                            str(mux_mkv),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=creationflags,
+                    )
+                    if proc_mkv.returncode == 0 and mux_mkv.exists() and mux_mkv.stat().st_size > 0:
+                        final_path = final_path.with_suffix(".mkv")
+                        self.item.filename = final_path.name
+                        self._move_across_drives(mux_mkv, final_path)
+                        muxed_ok = True
 
         if not muxed_ok:
-            # Direct TS container fallback if FFmpeg wasn't available
             if ext not in (".ts", ".mp4", ".mkv"):
                 final_path = final_path.with_suffix(".ts")
                 self.item.filename = final_path.name

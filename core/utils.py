@@ -214,7 +214,11 @@ def probe_url(
     user_agent: str = "",
 ) -> ProbeResult:
     """Inspect remote URL metadata using HEAD with GET Range=0-0 fallback."""
-    req_headers = dict(headers or {})
+    req_headers = {
+        k: v
+        for k, v in (headers or {}).items()
+        if v and not k.lower().startswith("x-turboidm-")
+    }
     if user_agent and not any(k.lower() == "user-agent" for k in req_headers):
         req_headers["User-Agent"] = user_agent
 

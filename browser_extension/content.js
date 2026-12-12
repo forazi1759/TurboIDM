@@ -48,7 +48,7 @@
   }
 
   const TERABOX_HOST_RE =
-    /(?:^|\.)(?:terabox|teraboxapp|1024terabox|1024tera|freeterabox|4funbox|mirrobox|nephobox|momerybox|tibibox|gibibox|pebibox|teraboxlink|teraboxshare|terasharelink|terasharefile|terafileshare|dubox|bestclouddrive)\.[a-z]+$|fancybox\.in$/i;
+    /(?:^|\.)(?:terabox|teraboxapp|1024terabox|1024tera|1024box|1024-terabox|tera1024box|freeterabox|teraboxfree|teraboxlite|4funbox|mirrobox|nephobox|momerybox|tibibox|gibibox|pebibox|teraboxlink|teraboxshare|terasharelink|terasharefile|terafileshare|dubox|bestclouddrive)\.[a-z]+$|fancybox\.in$/i;
 
   function isTeraBoxHost() {
     return TERABOX_HOST_RE.test(window.location.hostname || "");
