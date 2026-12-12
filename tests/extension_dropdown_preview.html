@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>TurboIDM Browser Extension — Interactive Video Dropdown Preview</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0F0F0F;
+      color: #F1F1F1;
+      font-family: "Segoe UI", Roboto, Arial, sans-serif;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+    .topbar {
+      height: 54px;
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #242424;
+    }
+    .yt-logo {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.5px;
+    }
+    .yt-badge {
+      background: #FF0000;
+      color: #FFF;
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 12px;
+    }
+    .search-box {
+      width: 360px;
+      max-width: 45vw;
+      height: 34px;
+      border-radius: 20px;
+      border: 1px solid #303030;
+      background: #121212;
+      color: #888;
+      display: flex;
+      align-items: center;
+      padding: 0 16px;
+      font-size: 13px;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(480px, 1fr) 310px;
+      gap: 20px;
+      padding: 20px 24px;
+      max-width: 1220px;
+      margin: 0 auto;
+    }
+    .player-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 12px;
+      background: radial-gradient(circle at 38% 42%, #2B3642 0%, #171B20 65%, #0D0F12 100%);
+      overflow: hidden;
+      border: 1px solid #262A30;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .player-center {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: #C7D0DA;
+      text-align: center;
+      padding: 20px;
+    }
+    .player-hint {
+      background: rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 13px;
+      color: #DCE6F2;
+    }
+    .controls {
+      padding: 10px 16px;
+      background: linear-gradient(180deg, transparent, rgba(0,0,0,0.85));
+    }
+    .scrub {
+      height: 4px;
+      background: rgba(255,255,255,0.25);
+      border-radius: 2px;
+      margin-bottom: 8px;
+      overflow: hidden;
+    }
+    .scrub-fill {
+      width: 24%;
+      height: 100%;
+      background: #FF0033;
+    }
+    .ctrl-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #DDD;
+    }
+    .video-title {
+      margin-top: 14px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .toast {
+      margin-top: 12px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      background: #17283D;
+      border: 1px solid #3569A8;
+      color: #D7ECFF;
+      font-size: 13px;
+      display: none;
+    }
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .side-card {
+      display: flex;
+      gap: 10px;
+    }
+    .thumb {
+      width: 140px;
+      height: 78px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #273445, #1A222D);
+      flex-shrink: 0;
+    }
+    .side-meta {
+      font-size: 12.5px;
+      color: #DDD;
+      line-height: 1.35;
+    }
+    .side-meta small {
+      color: #8E959E;
+      display: block;
+      margin-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="yt-logo"><span class="yt-badge">▶</span> YouTube <sup style="font-size:10px;color:#AAA;">BD</sup></div>
+    <div class="search-box">Search</div>
+    <div style="font-size:12px;color:#9FB6D1;">TurboIDM Extension Preview</div>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="player-wrap" id="mockVideoBox">
+        <div class="player-center">
+          <div style="font-size:38px;opacity:0.35;">▶</div>
+          <div class="player-hint">
+            Click <strong>"Download this video"</strong> at the top-right corner of this player to test the exact IDM format dropdown!
+          </div>
+        </div>
+        <div class="controls">
+          <div class="scrub"><div class="scrub-fill"></div></div>
+          <div class="ctrl-row">
+            <span>▶ &nbsp; 🔊 &nbsp; 7:45 / 45:10</span>
+            <span>CC &nbsp; ⚙ HD &nbsp; ⛶</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="video-title">I made 220v electricity from old car alternator! Simple yet effective</div>
+      <div class="toast" id="toastBox"></div>
+    </div>
+
+    <div class="sidebar">
+      <div class="side-card">
+        <div class="thumb"></div>
+        <div class="side-meta">DIY 12V to 220V Inverter Build<small>1.4M views • 2 weeks ago</small></div>
+      </div>
+      <div class="side-card">
+        <div class="thumb"></div>
+        <div class="side-meta">Things You Probably Didn't Know<small>890K views • 1 month ago</small></div>
+      </div>
+      <div class="side-card">
+        <div class="thumb"></div>
+        <div class="side-meta">High Efficiency Alternator Guide<small>410K views • 3 months ago</small></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mock chrome.* API + load our actual browser_extension/content.js logic verbatim -->
+  <script>
+    const MOCK_FORMATS = {
+      ok: true,
+      title: "I made 220v electricity from old car alternator! Simple yet effective",
+      formats: [
+        { format_id: "315+bestaudio", ext: "mkv", resolution: "2160p", filesize: 920000000, filesize_str: "877.38 MB", idm_label: "MKV file, quality 2160p 4K 60 fps", is_audio_only: false },
+        { format_id: "308+bestaudio", ext: "mkv", resolution: "1440p", filesize: 540000000, filesize_str: "514.98 MB", idm_label: "MKV file, quality 1440p HD 60 fps", is_audio_only: false },
+        { format_id: "299+bestaudio", ext: "mp4", resolution: "1080p", filesize: 285000000, filesize_str: "271.80 MB", idm_label: "MP4 file, quality 1080p HD 60 fps", is_audio_only: false },
+        { format_id: "298+bestaudio", ext: "mp4", resolution: "720p", filesize: 168000000, filesize_str: "160.22 MB", idm_label: "MP4 file, quality 720p HD 60 fps", is_audio_only: false },
+        { format_id: "135+bestaudio", ext: "mp4", resolution: "480p", filesize: 94000000, filesize_str: "89.65 MB", idm_label: "MP4 file, quality 480p", is_audio_only: false },
+        { format_id: "18", ext: "mp4", resolution: "360p", filesize: 56000000, filesize_str: "53.41 MB", idm_label: "MP4 file, quality 360p", is_audio_only: false },
+        { format_id: "133+bestaudio", ext: "mp4", resolution: "240p", filesize: 34000000, filesize_str: "32.42 MB", idm_label: "MP4 file, quality 240p", is_audio_only: false },
+        { format_id: "160+bestaudio", ext: "mp4", resolution: "144p", filesize: 19000000, filesize_str: "18.12 MB", idm_label: "MP4 file, quality 144p", is_audio_only: false },
+        { format_id: "bestaudio", ext: "m4a", resolution: "Audio", filesize: 28000000, filesize_str: "26.70 MB", idm_label: "M4A audio, best quality", is_audio_only: true }
+      ]
+    };
+
+    // Provide invisible <video> matching player box for authentic anchor positioning
+    const fakeVideo = document.createElement("video");
+    fakeVideo.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;opacity:0;";
+    document.getElementById("mockVideoBox").appendChild(fakeVideo);
+
+    window.chrome = {
+      storage: { sync: { get: (def, cb) => cb({ videoButton: true }) } },
+      runtime: {
+        lastError: null,
+        sendMessage: (msg, cb) => {
+          if (msg.type === "FETCH_VIDEO_FORMATS") {
+            setTimeout(() => cb(MOCK_FORMATS), 80);
+          } else if (msg.type === "DOWNLOAD_VIDEO_FORMAT") {
+            const box = document.getElementById("toastBox");
+            box.style.display = "block";
+            box.innerHTML = msg.download_all
+              ? `<strong>TurboIDM Desktop Bridge:</strong> Opened Video Grabber with all ${MOCK_FORMATS.formats.length} formats!`
+              : `<strong>TurboIDM Desktop Bridge:</strong> Sent <code>${msg.idm_label}</code> (${msg.ext.toUpperCase()}) &rarr; Opening classic <em>Download File Info</em> dialog!`;
+            cb({ ok: true });
+          }
+        }
+      }
+    };
+  </script>
+  <script>
+    // Mount exact same TurboIDM extension dropdown and open it automatically for instant preview
+    (function () {
+      const host = document.createElement("div");
+      host.id = "turboidm-video-panel-host";
+      host.style.cssText = "position:fixed;z-index:2147483647;pointer-events:auto;";
+      const shadow = host.attachShadow({ mode: "open" });
+
+      const style = document.createElement("style");
+      style.textContent = `
+        * { box-sizing: border-box; font-family: "Segoe UI", Tahoma, Arial, sans-serif; }
+        .idm-wrapper { position: relative; display: inline-flex; flex-direction: column; align-items: flex-start; user-select: none; }
+        .idm-bar {
+          display: inline-flex; align-items: center; gap: 6px; height: 25px; padding: 0 4px 0 7px;
+          background: linear-gradient(180deg, #FFFFFF 0%, #EEF4FC 46%, #D3E3F5 54%, #BFD5EE 100%);
+          border: 1px solid #6D89AD; border-radius: 3px;
+          box-shadow: 0 2px 7px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.9);
+          cursor: pointer;
+        }
+        .idm-bar.open { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-color: #4D4D4D; }
+        .idm-play-icon { width: 14px; height: 14px; flex-shrink: 0; display: block; }
+        .idm-bar-label { color: #D63916; font-size: 12.5px; font-weight: 700; letter-spacing: -0.1px; white-space: nowrap; padding-right: 4px; text-shadow: 0 1px 0 rgba(255,255,255,0.75); }
+        .idm-mini-btns { display: inline-flex; align-items: center; gap: 2px; margin-left: 2px; }
+        .idm-mini-btn {
+          width: 15px; height: 15px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+          font-size: 10.5px; font-weight: 700; line-height: 1; color: #364B68;
+          background: linear-gradient(180deg, #FAFCFF 0%, #DCE7F5 100%);
+          border: 1px solid #829BB9; border-radius: 2px; cursor: pointer;
+        }
+        .idm-mini-btn:hover { background: linear-gradient(180deg, #FFFFFF 0%, #C6DCF7 100%); border-color: #4976AA; color: #102A4A; }
+        .idm-dropdown {
+          display: none; position: absolute; top: 24px; left: 0; width: 495px; max-width: calc(100vw - 24px);
+          background: rgba(34, 34, 34, 0.96); border: 1px solid #4E4E4E; border-radius: 0 3px 4px 4px;
+          box-shadow: 0 10px 28px rgba(0,0,0,0.62); padding: 4px 0 6px 0; color: #ECECEC; font-size: 12.5px; line-height: 1.35;
+        }
+        .idm-dropdown.visible { display: block; }
+        .idm-download-all { display: flex; align-items: center; padding: 6px 14px 7px 34px; color: #F2F2F2; cursor: pointer; border-bottom: 1px solid #444444; margin-bottom: 4px; }
+        .idm-download-all:hover { background: rgba(255,255,255,0.13); color: #FFF; }
+        .idm-format-row { display: flex; align-items: center; gap: 8px; padding: 5px 14px 5px 16px; cursor: pointer; color: #EBEBEB; }
+        .idm-format-row:hover { background: rgba(255,255,255,0.14); color: #FFF; }
+        .idm-row-left { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; gap: 4px; overflow: hidden; }
+        .idm-row-num { flex-shrink: 0; min-width: 18px; color: #DCDCDC; }
+        .idm-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #F0F0F0; }
+        .idm-row-quality { flex: 0 0 auto; white-space: nowrap; color: #E3E3E3; min-width: 196px; }
+      `;
+
+      const wrap = document.createElement("div");
+      wrap.className = "idm-wrapper";
+      const bar = document.createElement("div");
+      bar.className = "idm-bar open";
+      bar.innerHTML = `
+        <svg class="idm-play-icon" viewBox="0 0 16 16"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#84F268"/><stop offset="50%" stop-color="#28BD24"/><stop offset="100%" stop-color="#148012"/></linearGradient></defs><polygon points="2,1.5 14.5,8 2,14.5" fill="url(#g)" stroke="#0F5C0E" stroke-width="1.2" stroke-linejoin="round"/></svg>
+        <span class="idm-bar-label">Download this video</span>
+        <span class="idm-mini-btns">
+          <button type="button" class="idm-mini-btn" data-act="help">?</button>
+          <button type="button" class="idm-mini-btn" data-act="close">×</button>
+        </span>
+      `;
+      const dd = document.createElement("div");
+      dd.className = "idm-dropdown visible";
+
+      const allRow = document.createElement("div");
+      allRow.className = "idm-download-all";
+      allRow.textContent = "Download all";
+      allRow.onclick = () => window.chrome.runtime.sendMessage({ type: "DOWNLOAD_VIDEO_FORMAT", download_all: true }, () => {});
+      dd.appendChild(allRow);
+
+      MOCK_FORMATS.formats.forEach((fmt, idx) => {
+        const row = document.createElement("div");
+        row.className = "idm-format-row";
+        row.title = `${MOCK_FORMATS.title}\n${fmt.idm_label} (${fmt.filesize_str})`;
+        row.innerHTML = `
+          <div class="idm-row-left"><span class="idm-row-num">${idx + 1}.</span><span class="idm-row-title">${MOCK_FORMATS.title}</span></div>
+          <span class="idm-row-quality">${fmt.idm_label}</span>
+        `;
+        row.onclick = () => {
+          dd.classList.remove("visible");
+          bar.classList.remove("open");
+          window.chrome.runtime.sendMessage({ type: "DOWNLOAD_VIDEO_FORMAT", ...fmt }, () => {});
+        };
+        dd.appendChild(row);
+      });
+
+      bar.onclick = (e) => {
+        e.stopPropagation();
+        const act = e.target.getAttribute && e.target.getAttribute("data-act");
+        if (act === "close") { host.style.display = "none"; return; }
+        const open = dd.classList.toggle("visible");
+        bar.classList.toggle("open", open);
+      };
+      document.addEventListener("click", () => { dd.classList.remove("visible"); bar.classList.remove("open"); });
+      dd.onclick = (e) => e.stopPropagation();
+
+      wrap.appendChild(bar);
+      wrap.appendChild(dd);
+      shadow.appendChild(style);
+      shadow.appendChild(wrap);
+      document.body.appendChild(host);
+
+      function position() {
+        const r = document.getElementById("mockVideoBox").getBoundingClientRect();
+        const barW = 186;
+        const left = Math.max(8, Math.round(r.right - barW - 2));
+        host.style.top = Math.max(6, Math.round(r.top - 12)) + "px";
+        host.style.left = left + "px";
+        const ddW = Math.min(495, window.innerWidth - 24);
+        dd.style.width = ddW + "px";
+        dd.style.left = (left + ddW > window.innerWidth - 12) ? (window.innerWidth - ddW - 12 - left) + "px" : "0px";
+      }
+      position();
+      window.addEventListener("resize", position);
+      window.addEventListener("scroll", position);
+    })();
+  </script>
+</body>
+</html>

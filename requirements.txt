@@ -1,0 +1,6 @@
+PyQt6>=6.6.0
+requests>=2.31.0
+yt-dlp[default]>=2026.11.23
+curl-cffi>=0.13.0
+deno>=2.3.0
+imageio-ffmpeg>=0.5.1
