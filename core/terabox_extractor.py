@@ -20,6 +20,7 @@ This module provides:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -27,11 +28,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 
+from core.config import get_app_data_dir
 from core.http_turbo import create_turbo_session
 
 try:
@@ -54,6 +57,36 @@ APP_ID = "250528"
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Official TeraBox Native P2SP / PC / Mobile Client User-Agents for unthrottled `locatedownload`
+P2SP_UA = (
+    "dubox;P2SP;2.2.91.249;dubox;4.2.0.1;I2404;android-android;16;"
+    "JSbridge1.0.10;jointbridge;1.1.39;"
+)
+PC_CLIENT_UA = "terabox;1.40.0.132;PC;PC-Windows;10.0.26100;WindowsTeraBox"
+ANDROID_WEB_UA = (
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36"
+)
+
+TERABOX_CACHE_DIR = "/TurboIDM_Cache"
+
+AUTH_API_ORIGINS = (
+    "https://dm.terabox.app",
+    "https://dm.1024terabox.com",
+    "https://www.1024terabox.com",
+    "https://www.terabox.app",
+    "https://www.terabox.com",
+    "https://www.1024tera.com",
+)
+
+PCS_LOCATE_ORIGINS = (
+    "https://dm.1024terabox.com",
+    "https://dm.terabox.app",
+    "https://www.1024terabox.com",
+    "https://c-jp.terabox.com",
+    "https://d.1024terabox.com",
 )
 
 TERABOX_DOMAIN_MARKERS = (
@@ -160,7 +193,7 @@ def _gen_dp_logid() -> str:
 
 
 def is_hls_like_url(url: str) -> bool:
-    """Return True for `.m3u8` URLs AND extensionless HLS endpoints like TeraBox `/share/streaming`."""
+    """Return True for `.m3u8` URLs AND extensionless HLS endpoints like TeraBox `/share/streaming` or `/api/streaming`."""
     if not url:
         return False
     low = url.lower()
@@ -170,7 +203,7 @@ def is_hls_like_url(url: str) -> bool:
         parsed = urlparse(url)
         path_low = parsed.path.lower()
         qs_low = parsed.query.lower()
-        if "/share/streaming" in path_low:
+        if "/share/streaming" in path_low or "/api/streaming" in path_low:
             return True
         if "m3u8" in qs_low or "mpegurl" in qs_low:
             return True
@@ -691,6 +724,1081 @@ def _cookie_str_to_dict(cookie_str: str) -> Dict[str, str]:
     return jar
 
 
+# ---------------------------------------------------------------------------
+# Persistent TeraBox Session Vault (`~/.turboidm/terabox_session.json`)
+# ---------------------------------------------------------------------------
+
+_SESSION_STORE_LOCK = threading.Lock()
+_BROWSER_HARVEST_TRIED = False
+
+
+def _get_session_store_path() -> Path:
+    return get_app_data_dir() / "terabox_session.json"
+
+
+def save_terabox_session(cookie_dict: Dict[str, str], home_origin: str = "") -> None:
+    """Persist authenticated TeraBox cookies (`ndus`, etc.) so manual desktop pastes also get P2SP speed."""
+    ndus = (cookie_dict.get("ndus") or "").strip()
+    if len(ndus) < 12:
+        return
+    keep_keys = ("ndus", "ndut_fmt", "browserid", "csrfToken", "lang", "BDUSS")
+    clean = {k: cookie_dict[k] for k in keep_keys if cookie_dict.get(k)}
+    if not clean.get("ndus"):
+        return
+    with _SESSION_STORE_LOCK:
+        path = _get_session_store_path()
+        prev_origin = ""
+        if not home_origin and path.exists():
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(old, dict):
+                    prev_origin = str(old.get("home_origin") or "")
+            except Exception:
+                pass
+        payload = {
+            "cookies": clean,
+            "home_origin": home_origin or prev_origin,
+            "updated_at": time.time(),
+        }
+        try:
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+
+def load_terabox_session() -> Tuple[Dict[str, str], str]:
+    """Load persisted TeraBox cookies & home origin from `~/.turboidm/terabox_session.json`."""
+    global _BROWSER_HARVEST_TRIED
+    with _SESSION_STORE_LOCK:
+        path = _get_session_store_path()
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    cks = raw.get("cookies")
+                    if isinstance(cks, dict) and len(str(cks.get("ndus") or "")) >= 12:
+                        return (
+                            {str(k): str(v) for k, v in cks.items() if k and v},
+                            str(raw.get("home_origin") or ""),
+                        )
+            except Exception:
+                pass
+
+    # One-time best-effort local Chromium/Firefox cookie check when no session has been saved yet
+    if not _BROWSER_HARVEST_TRIED:
+        _BROWSER_HARVEST_TRIED = True
+        try:
+            from yt_dlp.cookies import extract_cookies_from_browser  # type: ignore
+
+            for browser_name in ("chrome", "edge", "brave", "firefox"):
+                try:
+                    cj = extract_cookies_from_browser(browser_name)
+                    harvested: Dict[str, str] = {}
+                    home_dom = ""
+                    for c in cj:
+                        dom = str(getattr(c, "domain", "") or "").lstrip(".").lower()
+                        if not any(m in dom for m in TERABOX_DOMAIN_MARKERS):
+                            continue
+                        cname = str(getattr(c, "name", "") or "")
+                        cval = str(getattr(c, "value", "") or "")
+                        if cname and cval and cname not in harvested:
+                            harvested[cname] = cval
+                            if cname == "ndus" and not home_dom:
+                                home_dom = dom
+                    if len(harvested.get("ndus", "")) >= 12:
+                        inferred_origin = (
+                            f"https://dm.{home_dom}"
+                            if home_dom in ("terabox.app", "1024terabox.com")
+                            else (f"https://{home_dom}" if home_dom else "")
+                        )
+                        save_terabox_session(harvested, inferred_origin)
+                        return harvested, inferred_origin
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    return {}, ""
+
+
+def _merge_terabox_cookies(raw_cookie_str: str) -> Tuple[Dict[str, str], str]:
+    """Merge live Chrome extension cookies with saved `~/.turboidm/terabox_session.json` fallback."""
+    incoming = _cookie_str_to_dict(raw_cookie_str)
+    hint_dom = incoming.pop("__tb_home_dom", "").strip().lstrip(".").lower()
+    hint_origin = ""
+    if hint_dom:
+        if hint_dom in ("terabox.app", "1024terabox.com"):
+            hint_origin = f"https://dm.{hint_dom}"
+        elif hint_dom.startswith(("http://", "https://")):
+            hint_origin = hint_dom.rstrip("/")
+        else:
+            hint_origin = f"https://{hint_dom}"
+
+    if len(incoming.get("ndus", "")) >= 12:
+        save_terabox_session(incoming, hint_origin)
+        return incoming, hint_origin
+
+    saved_cks, saved_origin = load_terabox_session()
+    if saved_cks:
+        merged = dict(saved_cks)
+        merged.update(incoming)
+        return merged, (hint_origin or saved_origin)
+    return incoming, hint_origin
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Cloud-Transfer + Official PCS `locatedownload` P2SP Engine
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TeraBoxAuthContext:
+    home_origin: str
+    bdstoken: str
+    js_token: str
+    ndus: str
+    created_at: float
+
+
+_AUTH_CACHE_LOCK = threading.Lock()
+_AUTH_CONTEXT_CACHE: Dict[str, TeraBoxAuthContext] = {}
+_AUTH_CACHE_TTL = 900.0  # 15 minutes
+_LAST_CACHE_PRUNE_TS = 0.0
+
+
+def _gen_auth_logid(ndus: str = "") -> str:
+    seed = f"{int(time.time() * 1000)}{(ndus or 'turboidm')[:8]}{random.randint(1000, 9999)}"
+    return hashlib.md5(seed.encode("utf-8")).hexdigest().upper()
+
+
+def _format_cookie_header(cookie_dict: Dict[str, str], extra_tsid: str = "") -> str:
+    merged = {
+        k: v
+        for k, v in cookie_dict.items()
+        if k and v and not k.startswith("__tb_")
+    }
+    if extra_tsid:
+        merged["TSID"] = extra_tsid
+    return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+
+def _extract_bdstoken_and_jstoken(html: str) -> Tuple[str, str]:
+    if not html:
+        return "", ""
+    bdstoken = ""
+    m_bds = re.search(
+        r'["\']?bdstoken["\']?\s*[:=]\s*["\']([A-Za-z0-9_-]{8,})["\']',
+        html,
+    )
+    if m_bds:
+        cand_bds = m_bds.group(1).strip()
+        if cand_bds.lower() not in ("null", "undefined", "false"):
+            bdstoken = cand_bds
+
+    js_tok = _extract_tokens_from_html(html).get("jsToken", "")
+    if not js_tok:
+        try:
+            dec = unquote(unquote(html))
+            m_fn = re.search(r'fn\(["\']([A-Fa-f0-9]{32,})["\']\)', dec)
+            if m_fn:
+                js_tok = m_fn.group(1).strip()
+        except Exception:
+            pass
+    return bdstoken, js_tok
+
+
+def _prefix_to_origin(prefix: str, ref_origin: str) -> str:
+    p = (prefix or "").strip().lower().strip(".")
+    if not p:
+        return ref_origin
+    host = (urlparse(ref_origin).hostname or "1024terabox.com").lower()
+    parts = host.split(".")
+    root_dom = ".".join(parts[-2:]) if len(parts) >= 2 else "1024terabox.com"
+    if "." in p:
+        return f"https://{p}"
+    return f"https://{p}.{root_dom}"
+
+
+def _resolve_terabox_auth_context(
+    cookie_dict: Dict[str, str],
+    preferred_origins: List[str],
+    ua: str,
+    proxies: Optional[Dict[str, str]],
+    force_refresh: bool = False,
+) -> Optional[TeraBoxAuthContext]:
+    """Scrape `bdstoken` & `jsToken` for a logged-in `ndus` session without redirect loops."""
+    ndus = (cookie_dict.get("ndus") or "").strip()
+    if len(ndus) < 12:
+        return None
+
+    cache_key = hashlib.sha256(ndus.encode("utf-8")).hexdigest()[:16]
+    if not force_refresh:
+        with _AUTH_CACHE_LOCK:
+            cached = _AUTH_CONTEXT_CACHE.get(cache_key)
+            if cached and (time.monotonic() - cached.created_at) < _AUTH_CACHE_TTL:
+                return cached
+
+    cand_origins: List[str] = []
+    for o in list(preferred_origins) + list(AUTH_API_ORIGINS):
+        o_clean = (o or "").strip().rstrip("/")
+        if o_clean and o_clean not in cand_origins:
+            cand_origins.append(o_clean)
+
+    ck_header = _format_cookie_header(cookie_dict)
+    sess = _create_terabox_session(ua or DEFAULT_UA, cookie_dict, cand_origins[0] + "/", proxies)
+    try:
+        for base in cand_origins[:5]:
+            cur_base = base
+            is_local = (urlparse(cur_base).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+            nav_hdrs = {
+                "User-Agent": ua or DEFAULT_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": ck_header,
+                "Referer": f"{cur_base}/",
+                "Upgrade-Insecure-Requests": "1",
+            }
+            try:
+                html = ""
+                # Follow at most 3 non-login redirects manually so expired `ndus` fails in <0.2s!
+                target_u = f"{cur_base}/main"
+                for _hop in range(4):
+                    if HAS_CURL_CFFI and not is_local:
+                        r_m = cffi_requests.get(
+                            target_u,
+                            headers=nav_hdrs,
+                            proxies=proxies,
+                            timeout=(2.5, 4.5),
+                            allow_redirects=False,
+                            impersonate="chrome",
+                        )
+                    else:
+                        r_m = sess.get(
+                            target_u,
+                            headers=nav_hdrs,
+                            timeout=(2.5, 4.5),
+                            allow_redirects=False,
+                        )
+                    if r_m.status_code in (301, 302, 303, 307, 308):
+                        loc = str(r_m.headers.get("Location") or "").strip()
+                        if not loc or any(x in loc.lower() for x in ("/login", "passport", "signin")):
+                            html = ""
+                            break
+                        target_u = urljoin(target_u, loc)
+                        tp = urlparse(target_u)
+                        if tp.netloc:
+                            cur_base = f"{tp.scheme or 'https'}://{tp.netloc}"
+                            nav_hdrs["Referer"] = f"{cur_base}/"
+                        continue
+                    if r_m.status_code < 400:
+                        html = r_m.text or ""
+                    break
+
+                bdstoken, js_tok = _extract_bdstoken_and_jstoken(html)
+
+                # Fast JSON fallback `/api/gettemplatevariable` (also handles `errno == -6` Url-Domain-Prefix!)
+                if not bdstoken:
+                    for _attempt_p in range(2):
+                        r_tv = sess.get(
+                            f"{cur_base}/api/gettemplatevariable",
+                            params={
+                                "app_id": APP_ID,
+                                "web": "1",
+                                "channel": "dubox",
+                                "clienttype": "0",
+                                "fields": json.dumps(["bdstoken", "token", "uk"]),
+                            },
+                            headers={
+                                "User-Agent": ua or DEFAULT_UA,
+                                "Accept": "application/json, text/plain, */*",
+                                "Referer": f"{cur_base}/main",
+                                "Cookie": ck_header,
+                                "X-Requested-With": "XMLHttpRequest",
+                            },
+                            timeout=(2.2, 3.8),
+                            allow_redirects=False,
+                        )
+                        tv_data = r_tv.json() if r_tv.content else {}
+                        errno_tv = int(tv_data.get("errno") or 0)
+                        if errno_tv == -6:
+                            pfx = str(r_tv.headers.get("Url-Domain-Prefix") or "")
+                            if pfx:
+                                cur_base = _prefix_to_origin(pfx, cur_base)
+                                continue
+                        res_obj = tv_data.get("result") or {}
+                        if errno_tv == 0 and isinstance(res_obj, dict):
+                            cand_bds = str(res_obj.get("bdstoken") or "").strip()
+                            if cand_bds and cand_bds.lower() != "null":
+                                bdstoken = cand_bds
+                        break
+
+                if not bdstoken or bdstoken.lower() == "null":
+                    continue
+
+                if not js_tok:
+                    try:
+                        r_wap = sess.get(
+                            f"{cur_base}/main?category=all",
+                            headers=nav_hdrs,
+                            timeout=(2.0, 3.5),
+                            allow_redirects=False,
+                        )
+                        if r_wap.status_code < 400 and r_wap.text:
+                            _, js_tok = _extract_bdstoken_and_jstoken(r_wap.text)
+                    except Exception:
+                        pass
+
+                ctx = TeraBoxAuthContext(
+                    home_origin=cur_base,
+                    bdstoken=bdstoken,
+                    js_token=js_tok,
+                    ndus=ndus,
+                    created_at=time.monotonic(),
+                )
+                with _AUTH_CACHE_LOCK:
+                    _AUTH_CONTEXT_CACHE[cache_key] = ctx
+                save_terabox_session(cookie_dict, cur_base)
+                return ctx
+            except Exception:
+                continue
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    return None
+
+
+def _probe_p2sp_url(
+    cand_url: str,
+    p2sp_headers: Dict[str, str],
+    proxies: Optional[Dict[str, str]],
+) -> Tuple[str, int, bool]:
+    """Verify a PCS `locatedownload` URL returns HTTP 200/206 binary media (not 403 JSON)."""
+    req_h = {
+        k: v
+        for k, v in p2sp_headers.items()
+        if v and not k.lower().startswith("x-turboidm-")
+    }
+    req_h["Range"] = "bytes=0-4095"
+    req_h["Accept-Encoding"] = "identity"
+    host = (urlparse(cand_url).hostname or "").lower()
+    is_local = host in ("127.0.0.1", "localhost", "::1")
+
+    if HAS_CURL_CFFI and not is_local:
+        try:
+            r = cffi_requests.get(
+                cand_url,
+                headers=req_h,
+                proxies=proxies,
+                timeout=(2.5, 4.5),
+                allow_redirects=True,
+                impersonate="chrome",
+                http_version=CFFI_HTTP_V1_1,
+            )
+            if r.status_code in (200, 206):
+                ct = (r.headers.get("Content-Type") or "").lower()
+                body = r.content or b""
+                if (
+                    "text/html" not in ct
+                    and "application/json" not in ct
+                    and not body[:32].lstrip().lower().startswith((b"<!doctype", b"<html", b'{"error_code"', b'{"errno"'))
+                ):
+                    sz = 0
+                    if r.status_code == 206:
+                        m = re.search(r"/(\d+)$", r.headers.get("Content-Range", ""))
+                        if m:
+                            sz = int(m.group(1))
+                    if sz <= 0:
+                        cl = r.headers.get("Content-Length", "")
+                        if cl.isdigit():
+                            sz = int(cl)
+                    return str(r.url or cand_url), sz, (r.status_code == 206)
+        except Exception:
+            pass
+
+    try:
+        with requests.get(
+            cand_url,
+            headers=req_h,
+            proxies=proxies,
+            timeout=(2.5, 4.5),
+            allow_redirects=True,
+            stream=True,
+        ) as resp:
+            if resp.status_code not in (200, 206):
+                return "", 0, False
+            ct = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ct or "application/json" in ct:
+                return "", 0, False
+            sample = next(resp.iter_content(chunk_size=4096), b"")
+            if sample[:32].lstrip().lower().startswith((b"<!doctype", b"<html", b'{"error_code"', b'{"errno"')):
+                return "", 0, False
+            sz = 0
+            if resp.status_code == 206:
+                m = re.search(r"/(\d+)$", resp.headers.get("Content-Range", ""))
+                if m:
+                    sz = int(m.group(1))
+            if sz <= 0:
+                cl = resp.headers.get("Content-Length", "")
+                if cl.isdigit():
+                    sz = int(cl)
+            return str(resp.url or cand_url), sz, (resp.status_code == 206)
+    except Exception:
+        return "", 0, False
+
+
+def _locate_owned_pcs_mirrors(
+    sess: Any,
+    ctx: TeraBoxAuthContext,
+    my_path: str,
+    my_fs_id: str,
+    cookie_dict: Dict[str, str],
+    sekey: str,
+    proxies: Optional[Dict[str, str]],
+) -> Tuple[List[str], int, Dict[str, str]]:
+    """Mint official unthrottled P2SP CDN mirrors via PCS `method=locatedownload&clienttype=17&vip=2`."""
+    ck_str = _format_cookie_header(cookie_dict, extra_tsid=sekey)
+    logid = _gen_auth_logid(ctx.ndus)
+    home = ctx.home_origin
+    is_local = (urlparse(home).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+    baseline_dlink = ""
+    meta_size = 0
+    if my_fs_id:
+        try:
+            q_fm = {
+                "app_id": APP_ID,
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "dp-logid": logid,
+                "fsids": json.dumps([int(my_fs_id)]) if my_fs_id.isdigit() else f"[{my_fs_id}]",
+                "dlink": "1",
+                "thumb": "0",
+                "bdstoken": ctx.bdstoken,
+            }
+            if ctx.js_token:
+                q_fm["jsToken"] = ctx.js_token
+            r_fm = sess.get(
+                f"{home}/api/filemetas",
+                params=q_fm,
+                headers={
+                    "User-Agent": DEFAULT_UA,
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{home}/main",
+                    "Cookie": ck_str,
+                },
+                timeout=(2.5, 4.5),
+            )
+            fm_json = r_fm.json() if r_fm.content else {}
+            info_list = fm_json.get("info") or fm_json.get("list") or []
+            if isinstance(info_list, list) and info_list:
+                f_entry = info_list[0] or {}
+                baseline_dlink = str(f_entry.get("dlink") or "").replace("&amp;", "&").strip()
+                meta_size = int(f_entry.get("size") or 0)
+        except Exception:
+            pass
+
+    encoded_path = quote(my_path, safe="")
+    pcs_bases: List[str] = [home]
+    if not is_local:
+        for po in PCS_LOCATE_ORIGINS:
+            if po not in pcs_bases:
+                pcs_bases.append(po)
+
+    pcs_urls: List[str] = []
+    for pcs_base in pcs_bases[:3]:
+        locate_url = (
+            f"{pcs_base}/rest/2.0/pcs/file"
+            f"?ant=1&app_id={APP_ID}&channel=0&check_blue=1&clienttype=17"
+            f"&method=locatedownload&path={encoded_path}&vip=2"
+        )
+        p2sp_req_hdrs = {
+            "User-Agent": P2SP_UA,
+            "Accept": "*/*",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": f"{home}/",
+            "Cookie": ck_str,
+        }
+        try:
+            if HAS_CURL_CFFI and not is_local:
+                mr = cffi_requests.post(
+                    locate_url,
+                    data=" =",
+                    headers=p2sp_req_hdrs,
+                    proxies=proxies,
+                    timeout=(2.8, 5.0),
+                    allow_redirects=True,
+                    impersonate="chrome",
+                )
+            else:
+                mr = sess.post(
+                    locate_url,
+                    data=" =",
+                    headers=p2sp_req_hdrs,
+                    timeout=(2.8, 5.0),
+                    allow_redirects=True,
+                )
+            if mr.status_code >= 400 or not mr.content:
+                continue
+            m_data = mr.json()
+            for u_obj in m_data.get("urls") or []:
+                if isinstance(u_obj, dict):
+                    u_str = str(u_obj.get("url") or "").replace("&amp;", "&").strip()
+                    if u_str.startswith(("http://", "https://")) and u_str not in pcs_urls:
+                        pcs_urls.append(u_str)
+            direct_dl = str(m_data.get("dlink") or "").replace("&amp;", "&").strip()
+            if direct_dl.startswith(("http://", "https://")) and direct_dl not in pcs_urls:
+                pcs_urls.append(direct_dl)
+            if pcs_urls:
+                break
+        except Exception:
+            continue
+
+    if baseline_dlink and baseline_dlink not in pcs_urls:
+        pcs_urls.append(baseline_dlink)
+
+    if not pcs_urls:
+        return [], 0, {}
+
+    dl_hdrs = {
+        "User-Agent": P2SP_UA,
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+        "Connection": "keep-alive",
+        "Referer": f"{home}/",
+        "Cookie": ck_str,
+        "X-TurboIDM-P2SP": "1",
+        "X-TurboIDM-Cleanup-Path": my_path,
+        "X-TurboIDM-Cleanup-Fid": str(my_fs_id or ""),
+        "X-TurboIDM-Home-Origin": home,
+    }
+
+    # Verify lead mirror responds 200/206 with binary stream (and capture exact Content-Range size)
+    verified_urls: List[str] = []
+    exact_sz = meta_size
+    for idx, cand_u in enumerate(pcs_urls):
+        if idx == 0 or not verified_urls:
+            fin_u, pr_sz, _ = _probe_p2sp_url(cand_u, dl_hdrs, proxies)
+            if fin_u:
+                verified_urls.append(cand_u)
+                if pr_sz > 0:
+                    exact_sz = pr_sz
+        else:
+            verified_urls.append(cand_u)
+
+    if not verified_urls:
+        return [], 0, {}
+
+    dl_hdrs["X-TurboIDM-Mirror-Pool"] = json.dumps(verified_urls)
+    return verified_urls, exact_sz, dl_hdrs
+
+
+def _prune_old_cache_entries_async(
+    home_origin: str,
+    bdstoken: str,
+    js_token: str,
+    cookie_str: str,
+    stale_paths: List[str],
+    proxies: Optional[Dict[str, str]],
+) -> None:
+    if not stale_paths or not bdstoken:
+        return
+
+    def _bg() -> None:
+        try:
+            q = {
+                "app_id": APP_ID,
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "opera": "delete",
+                "async": "2",
+                "onnest": "fail",
+                "bdstoken": bdstoken,
+            }
+            if js_token:
+                q["jsToken"] = js_token
+            requests.post(
+                f"{home_origin}/api/filemanager",
+                params=q,
+                data={"filelist": json.dumps(stale_paths)},
+                headers={
+                    "User-Agent": DEFAULT_UA,
+                    "Referer": f"{home_origin}/main",
+                    "Origin": home_origin,
+                    "Cookie": cookie_str,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                proxies=proxies,
+                timeout=(3.0, 6.0),
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg, name="TeraBoxCachePrune", daemon=True).start()
+
+
+def cleanup_terabox_cache_file_async(
+    remote_path: str,
+    home_origin: str,
+    cookie_str: str,
+    proxies: Optional[Dict[str, str]] = None,
+) -> None:
+    """Delete temporary `/TurboIDM_Cache/...` cloud copy once local download completes 100%."""
+    if not remote_path or not remote_path.startswith(TERABOX_CACHE_DIR + "/"):
+        return
+
+    def _worker() -> None:
+        try:
+            ck_dict, saved_home = _merge_terabox_cookies(cookie_str)
+            eff_home = (home_origin or saved_home or "").strip().rstrip("/")
+            ctx = _resolve_terabox_auth_context(
+                ck_dict,
+                [eff_home] if eff_home else [],
+                DEFAULT_UA,
+                proxies,
+            )
+            if not ctx:
+                return
+            q = {
+                "app_id": APP_ID,
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "opera": "delete",
+                "async": "2",
+                "onnest": "fail",
+                "bdstoken": ctx.bdstoken,
+            }
+            if ctx.js_token:
+                q["jsToken"] = ctx.js_token
+            requests.post(
+                f"{ctx.home_origin}/api/filemanager",
+                params=q,
+                data={"filelist": json.dumps([remote_path])},
+                headers={
+                    "User-Agent": DEFAULT_UA,
+                    "Referer": f"{ctx.home_origin}/main",
+                    "Origin": ctx.home_origin,
+                    "Cookie": _format_cookie_header(ck_dict),
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                proxies=proxies,
+                timeout=(3.0, 6.0),
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="TeraBoxCacheCleanup", daemon=True).start()
+
+
+def _transfer_and_locate_p2sp(
+    chosen_file: dict,
+    surl: str,
+    share_origin: str,
+    tokens: Dict[str, str],
+    cookie_dict: Dict[str, str],
+    preferred_home: str,
+    ua: str,
+    proxies: Optional[Dict[str, str]],
+    need_owned_hls: bool = False,
+) -> Tuple[List[str], int, Dict[str, str], List[Tuple[int, str, ParsedHlsPlaylist, str]]]:
+    """Transfer shared file to `/TurboIDM_Cache` and resolve unthrottled P2SP mirrors + owned HLS."""
+    global _LAST_CACHE_PRUNE_TS
+    if len(cookie_dict.get("ndus") or "") < 12:
+        return [], 0, {}, []
+
+    fs_id = str(chosen_file.get("fs_id") or chosen_file.get("fid") or "").strip()
+    share_id = str(tokens.get("shareid") or "").strip()
+    uk = str(tokens.get("uk") or "").strip()
+    if not fs_id:
+        return [], 0, {}, []
+
+    pref_origins: List[str] = []
+    for cand_o in (preferred_home, share_origin):
+        if cand_o and cand_o not in pref_origins:
+            pref_origins.append(cand_o)
+
+    ctx = _resolve_terabox_auth_context(cookie_dict, pref_origins, ua, proxies)
+    if not ctx:
+        return [], 0, {}, []
+
+    sekey = unquote(tokens.get("randsk") or "")
+    ck_str = _format_cookie_header(cookie_dict, extra_tsid=sekey)
+    sess = _create_terabox_session(ua or DEFAULT_UA, cookie_dict, f"{ctx.home_origin}/main", proxies)
+    if sekey:
+        try:
+            sess.cookies.set("TSID", sekey)
+        except Exception:
+            pass
+
+    target_name = str(chosen_file.get("server_filename") or "").strip()
+    target_size = int(chosen_file.get("size") or 0)
+    target_stem = target_name.rsplit(".", 1)[0].lower() if "." in target_name else target_name.lower()
+
+    def _list_cache_dir(home_base: str, bds: str, jst: str) -> Tuple[Optional[dict], List[str], bool]:
+        """Return `(matched_entry, stale_paths, dir_exists)`."""
+        q_ls = {
+            "app_id": APP_ID,
+            "web": "1",
+            "channel": "dubox",
+            "clienttype": "0",
+            "dir": TERABOX_CACHE_DIR,
+            "num": "100",
+            "page": "1",
+            "order": "time",
+            "desc": "1",
+            "bdstoken": bds,
+        }
+        if jst:
+            q_ls["jsToken"] = jst
+        try:
+            r = sess.get(
+                f"{home_base}/api/list",
+                params=q_ls,
+                headers={
+                    "User-Agent": ua or DEFAULT_UA,
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{home_base}/main",
+                    "Cookie": ck_str,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=(2.5, 4.5),
+            )
+            d = r.json() if r.content else {}
+        except Exception:
+            return None, [], False
+        errno_val = int(d.get("errno") or 0)
+        if errno_val in (-9, 2):
+            return None, [], False
+        if errno_val != 0 or not isinstance(d.get("list"), list):
+            return None, [], True
+
+        now_epoch = time.time()
+        matched: Optional[dict] = None
+        stale: List[str] = []
+        for item in d["list"]:
+            if not isinstance(item, dict) or int(item.get("isdir") or 0) == 1:
+                continue
+            iname = str(item.get("server_filename") or "")
+            isize = int(item.get("size") or 0)
+            ipath = str(item.get("path") or "")
+            mtime = int(item.get("server_mtime") or item.get("local_mtime") or 0)
+
+            name_match = bool(target_name) and (
+                iname == target_name
+                or (target_stem and iname.lower().startswith(target_stem))
+            )
+            size_match = (target_size <= 0) or (isize == target_size)
+            if matched is None and name_match and size_match and ipath:
+                matched = item
+            elif ipath and mtime > 0 and (now_epoch - mtime) > 21600:
+                stale.append(ipath)
+        return matched, stale, True
+
+    def _ensure_cache_dir(home_base: str, bds: str, jst: str) -> None:
+        q_cr = {
+            "a": "commit",
+            "app_id": APP_ID,
+            "web": "1",
+            "channel": "dubox",
+            "clienttype": "0",
+            "bdstoken": bds,
+        }
+        if jst:
+            q_cr["jsToken"] = jst
+        sess.post(
+            f"{home_base}/api/create",
+            params=q_cr,
+            data={
+                "path": TERABOX_CACHE_DIR,
+                "isdir": "1",
+                "size": "0",
+                "block_list": "[]",
+                "method": "post",
+            },
+            headers={
+                "User-Agent": ua or DEFAULT_UA,
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": home_base,
+                "Referer": f"{home_base}/main",
+                "Cookie": ck_str,
+            },
+            timeout=(2.5, 4.5),
+        )
+
+    try:
+        eff_js = ctx.js_token or tokens.get("jsToken") or ""
+        cached_entry, stale_list, dir_exists = _list_cache_dir(ctx.home_origin, ctx.bdstoken, eff_js)
+        if stale_list and (time.monotonic() - _LAST_CACHE_PRUNE_TS) > 300.0:
+            _LAST_CACHE_PRUNE_TS = time.monotonic()
+            _prune_old_cache_entries_async(
+                ctx.home_origin, ctx.bdstoken, eff_js, ck_str, stale_list[:20], proxies
+            )
+
+        my_path = str((cached_entry or {}).get("path") or "")
+        my_fs_id = str((cached_entry or {}).get("fs_id") or "")
+
+        if not my_path and share_id and uk:
+            if not dir_exists:
+                _ensure_cache_dir(ctx.home_origin, ctx.bdstoken, eff_js)
+
+            profiles = [
+                ("0", ua or DEFAULT_UA),
+                ("12", PC_CLIENT_UA),
+                ("5", ANDROID_WEB_UA),
+            ]
+            transferred_ok = False
+            for ct_code, prof_ua in profiles:
+                logid = _gen_auth_logid(ctx.ndus)
+                q_tr = {
+                    "app_id": APP_ID,
+                    "web": "1" if ct_code == "0" else "0",
+                    "channel": "dubox",
+                    "clienttype": ct_code,
+                    "dp-logid": logid,
+                    "shareid": share_id,
+                    "from": uk,
+                    "ondup": "newcopy",
+                    "async": "2",
+                    "bdstoken": ctx.bdstoken,
+                    "logid": logid,
+                }
+                if eff_js:
+                    q_tr["jsToken"] = eff_js
+                if sekey:
+                    q_tr["sekey"] = sekey
+
+                fs_val = int(fs_id) if fs_id.isdigit() else fs_id
+                tr_hdrs = {
+                    "User-Agent": prof_ua,
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": ctx.home_origin,
+                    "Referer": f"{ctx.home_origin}/sharing/link?surl={surl}" if surl else f"{ctx.home_origin}/main",
+                    "Cookie": ck_str,
+                    "X-Requested-With": "XMLHttpRequest",
+                }
+                r_tr = sess.post(
+                    f"{ctx.home_origin}/share/transfer",
+                    params=q_tr,
+                    data={
+                        "fsidlist": json.dumps([fs_val]),
+                        "path": TERABOX_CACHE_DIR,
+                    },
+                    headers=tr_hdrs,
+                    timeout=(3.0, 6.0),
+                )
+                tr_json = r_tr.json() if r_tr.content else {}
+                errno_tr = int(tr_json.get("errno") or 0)
+
+                if errno_tr == -6:
+                    pfx = str(r_tr.headers.get("Url-Domain-Prefix") or "")
+                    if pfx:
+                        new_home = _prefix_to_origin(pfx, ctx.home_origin)
+                        new_ctx = _resolve_terabox_auth_context(
+                            cookie_dict, [new_home], ua, proxies, force_refresh=True
+                        )
+                        if new_ctx:
+                            ctx = new_ctx
+                            eff_js = ctx.js_token or eff_js
+                            continue
+
+                if errno_tr == 2:
+                    _ensure_cache_dir(ctx.home_origin, ctx.bdstoken, eff_js)
+                    r_tr = sess.post(
+                        f"{ctx.home_origin}/share/transfer",
+                        params=q_tr,
+                        data={"fsidlist": json.dumps([fs_val]), "path": TERABOX_CACHE_DIR},
+                        headers=tr_hdrs,
+                        timeout=(3.0, 6.0),
+                    )
+                    tr_json = r_tr.json() if r_tr.content else {}
+                    errno_tr = int(tr_json.get("errno") or 0)
+
+                if errno_tr in (0, 12, -8):
+                    task_id = str(
+                        tr_json.get("task_id")
+                        or ((tr_json.get("extra") or {}).get("task_id") if isinstance(tr_json.get("extra"), dict) else "")
+                        or ""
+                    ).strip()
+                    if task_id:
+                        for _poll in range(8):
+                            time.sleep(0.30)
+                            r_tq = sess.get(
+                                f"{ctx.home_origin}/share/taskquery",
+                                params={
+                                    "app_id": APP_ID,
+                                    "web": "1",
+                                    "channel": "dubox",
+                                    "clienttype": "0",
+                                    "taskid": task_id,
+                                    "bdstoken": ctx.bdstoken,
+                                },
+                                headers={
+                                    "User-Agent": ua or DEFAULT_UA,
+                                    "Referer": f"{ctx.home_origin}/main",
+                                    "Cookie": ck_str,
+                                },
+                                timeout=(2.0, 3.5),
+                            )
+                            tq_json = r_tq.json() if r_tq.content else {}
+                            if str(tq_json.get("status") or "").lower() in ("success", "failed"):
+                                break
+
+                    extra_list = (
+                        (tr_json.get("extra") or {}).get("list")
+                        if isinstance(tr_json.get("extra"), dict)
+                        else None
+                    )
+                    if isinstance(extra_list, list) and extra_list:
+                        first_ex = extra_list[0] or {}
+                        if first_ex.get("to"):
+                            my_path = str(first_ex["to"])
+                        if first_ex.get("to_fs_id"):
+                            my_fs_id = str(first_ex["to_fs_id"])
+                    transferred_ok = True
+                    break
+
+            if transferred_ok and (not my_path or not my_fs_id):
+                found_after, _, _ = _list_cache_dir(ctx.home_origin, ctx.bdstoken, eff_js)
+                if found_after:
+                    my_path = str(found_after.get("path") or my_path)
+                    my_fs_id = str(found_after.get("fs_id") or my_fs_id)
+
+        if not my_path:
+            return [], 0, {}, []
+
+        # Run PCS `locatedownload` + optional owned `/api/streaming` HLS in parallel!
+        owned_hls_hits: List[Tuple[int, str, ParsedHlsPlaylist, str]] = []
+
+        def _probe_owned_hls(m_type: str, h_val: int) -> Optional[Tuple[int, str, ParsedHlsPlaylist, str]]:
+            q_os = {
+                "app_id": APP_ID,
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "1",
+                "dp-logid": _gen_auth_logid(ctx.ndus),
+                "path": my_path,
+                "type": m_type,
+                "bdstoken": ctx.bdstoken,
+                "isplayer": "1",
+                "check_blue": "1",
+                "resolution": f"{h_val}p",
+            }
+            if eff_js:
+                q_os["jsToken"] = eff_js
+            os_url = f"{ctx.home_origin}/api/streaming?{urlencode(q_os)}"
+            os_hdrs = {
+                "User-Agent": ua or DEFAULT_UA,
+                "Referer": f"{ctx.home_origin}/main",
+                "Origin": ctx.home_origin,
+                "Cookie": ck_str,
+            }
+            _, _, pl, _ = probe_hls_playlist_and_size(
+                os_url,
+                headers=os_hdrs,
+                proxies=proxies,
+                preferred_height=h_val,
+                timeout=4,
+                sample_segments=False,
+            )
+            if pl and len(pl.segments) >= 2:
+                return h_val, m_type, pl, os_url
+            return None
+
+        if need_owned_hls and _is_playable_entry(chosen_file):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                pcs_fut = pool.submit(
+                    _locate_owned_pcs_mirrors, sess, ctx, my_path, my_fs_id, cookie_dict, sekey, proxies
+                )
+                hls_futs = [
+                    pool.submit(_probe_owned_hls, mt, hh)
+                    for mt, hh in (
+                        ("M3U8_AUTO_1080", 1080),
+                        ("M3U8_AUTO_720", 720),
+                        ("M3U8_AUTO_480", 480),
+                    )
+                ]
+                pcs_urls, pcs_sz, pcs_hdrs = pcs_fut.result()
+                for hf in hls_futs:
+                    try:
+                        hr = hf.result()
+                        if hr:
+                            owned_hls_hits.append(hr)
+                    except Exception:
+                        pass
+        else:
+            pcs_urls, pcs_sz, pcs_hdrs = _locate_owned_pcs_mirrors(
+                sess, ctx, my_path, my_fs_id, cookie_dict, sekey, proxies
+            )
+
+        return pcs_urls, pcs_sz, pcs_hdrs, owned_hls_hits
+    except Exception:
+        return [], 0, {}, []
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def refresh_terabox_p2sp_links(
+    source_url: str,
+    headers: Optional[Dict[str, str]] = None,
+    proxies: Optional[Dict[str, str]] = None,
+) -> Tuple[List[str], Dict[str, str]]:
+    """Fast mid-download token refresher for HTTP 401/403/410 on long P2SP transfers."""
+    hdrs = dict(headers or {})
+    ck_dict, saved_home = _merge_terabox_cookies(str(hdrs.get("Cookie") or ""))
+    cached_path = str(hdrs.get("X-TurboIDM-Cleanup-Path") or "").strip()
+    cached_fid = str(hdrs.get("X-TurboIDM-Cleanup-Fid") or "").strip()
+    home_hint = str(hdrs.get("X-TurboIDM-Home-Origin") or saved_home or "").strip()
+
+    # Fast 0.3s path: if file is already in `/TurboIDM_Cache`, call `locatedownload` directly!
+    if cached_path and len(ck_dict.get("ndus") or "") >= 12:
+        ctx = _resolve_terabox_auth_context(
+            ck_dict, [home_hint] if home_hint else [], DEFAULT_UA, proxies
+        )
+        if ctx:
+            sess = _create_terabox_session(DEFAULT_UA, ck_dict, f"{ctx.home_origin}/main", proxies)
+            try:
+                sekey = ck_dict.get("TSID", "")
+                urls, _sz, new_hdrs = _locate_owned_pcs_mirrors(
+                    sess, ctx, cached_path, cached_fid, ck_dict, sekey, proxies
+                )
+                if urls:
+                    new_hdrs["X-TurboIDM-Source-Page"] = source_url
+                    return urls, new_hdrs
+            finally:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+    # Full re-extraction fallback
+    if source_url and is_terabox_url(source_url):
+        tb = extract_terabox_info(
+            source_url,
+            chrome_cookies=_format_cookie_header(ck_dict),
+            proxies=proxies,
+        )
+        for fmt in tb.get("formats") or []:
+            d_u = str(fmt.get("direct_url") or "")
+            if d_u and not is_hls_like_url(d_u):
+                fh = dict(fmt.get("http_headers") or {})
+                pool_raw = fh.get("X-TurboIDM-Mirror-Pool", "")
+                try:
+                    pool_list = json.loads(pool_raw) if pool_raw else [d_u]
+                except Exception:
+                    pool_list = [d_u]
+                return [u for u in pool_list if isinstance(u, str) and u], fh
+    return [], {}
+
+
 def _create_terabox_session(
     ua: str,
     cookie_dict: Dict[str, str],
@@ -834,8 +1942,9 @@ def extract_terabox_info(
         if st_parsed.netloc:
             origin = f"{st_parsed.scheme or 'https'}://{st_parsed.netloc}"
 
-    cookie_dict = _cookie_str_to_dict(chrome_cookies)
-    merged_cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_dict.items())
+    cookie_dict, preferred_home = _merge_terabox_cookies(chrome_cookies)
+    has_ndus = len(cookie_dict.get("ndus") or "") >= 12
+    merged_cookie_header = _format_cookie_header(cookie_dict)
     tokens: Dict[str, str] = dict(stream_params)
     page_referer = url
 
@@ -853,20 +1962,24 @@ def extract_terabox_info(
 
         try:
             for base in cand_bases[:max_bases]:
+                eff_base = base
                 try:
-                    page_u = f"{base}/sharing/link?surl={surl}"
+                    page_u = f"{eff_base}/sharing/link?surl={surl}"
                     # Scrape HTML / lightweight mobile `/wap/share/filelist` when `jsToken` or `uk`/`shareid` is missing
                     if not (tokens.get("uk") and tokens.get("shareid") and tokens.get("jsToken")):
                         pr = meta_sess.get(page_u, timeout=req_timeout, allow_redirects=True)
                         if pr.status_code < 400 and pr.text:
+                            if pr.url:
+                                ref_out = str(pr.url)
+                                rp = urlparse(ref_out)
+                                if rp.netloc and is_terabox_url(ref_out):
+                                    eff_base = f"{rp.scheme or 'https'}://{rp.netloc}"
                             init_toks, init_files = _extract_initial_state_share_info(pr.text)
                             for tk, tv in init_toks.items():
                                 tokens.setdefault(tk, tv)
                             scraped = _extract_tokens_from_html(pr.text)
                             for tk, tv in scraped.items():
                                 tokens.setdefault(tk, tv)
-                            if pr.url:
-                                ref_out = str(pr.url)
                             # Single-file share in `window.__INITIAL_STATE__` with full signing tokens -> 0 extra calls!
                             if (
                                 init_files
@@ -875,20 +1988,25 @@ def extract_terabox_info(
                                 and tokens.get("sign")
                                 and not any(int(x.get("isdir") or 0) == 1 for x in init_files)
                             ):
-                                return init_files, base, ref_out
+                                return init_files, eff_base, ref_out
 
                     # Modern TeraBox desktop SPA (`dm.terabox.app`) loads `jsToken` dynamically in JS,
                     # whereas `/wap/share/filelist?surl={surl}&clearCache=1` embeds `fn%28%22...%22%29` directly!
                     if not tokens.get("jsToken"):
                         try:
                             wap_r = meta_sess.get(
-                                f"{base}/wap/share/filelist",
+                                f"{eff_base}/wap/share/filelist",
                                 params={"surl": surl, "clearCache": "1"},
                                 headers={"Referer": ref_out},
                                 timeout=(2.2, 3.5),
                                 allow_redirects=True,
                             )
                             if wap_r.status_code < 400 and wap_r.text:
+                                if wap_r.url:
+                                    wp = urlparse(str(wap_r.url))
+                                    if wp.netloc and is_terabox_url(str(wap_r.url)):
+                                        eff_base = f"{wp.scheme or 'https'}://{wp.netloc}"
+                                        ref_out = f"{eff_base}/sharing/link?surl={surl}"
                                 wap_toks = _extract_tokens_from_html(wap_r.text)
                                 for tk, tv in wap_toks.items():
                                     tokens.setdefault(tk, tv)
@@ -913,7 +2031,7 @@ def extract_terabox_info(
                     if tokens.get("jsToken"):
                         q_init["jsToken"] = tokens["jsToken"]
                     r_init = meta_sess.get(
-                        f"{base}/api/shorturlinfo",
+                        f"{eff_base}/api/shorturlinfo",
                         params=q_init,
                         headers={"Referer": ref_out, "X-Requested-With": "XMLHttpRequest"},
                         timeout=req_timeout,
@@ -927,7 +2045,7 @@ def extract_terabox_info(
                             tokens["shareid"] = str(data_init["share_id"])
                         files = _flatten_share_entries(
                             meta_sess,
-                            base,
+                            eff_base,
                             surl,
                             data_init["list"],
                             tokens,
@@ -935,7 +2053,7 @@ def extract_terabox_info(
                             target_fid=str(tokens.get("fid") or ""),
                         )
                         if files:
-                            return files, base, ref_out
+                            return files, eff_base, ref_out
 
                     # Fast `/share/list` fallback (also harvests `share_id`/`shareid`, `uk`, `sign`, `timestamp`!)
                     q_list = {
@@ -954,7 +2072,7 @@ def extract_terabox_info(
                     if tokens.get("jsToken"):
                         q_list["jsToken"] = tokens["jsToken"]
                     r_ls = meta_sess.get(
-                        f"{base}/share/list",
+                        f"{eff_base}/share/list",
                         params=q_list,
                         headers={"Referer": ref_out, "X-Requested-With": "XMLHttpRequest"},
                         timeout=req_timeout,
@@ -968,7 +2086,7 @@ def extract_terabox_info(
                             tokens["shareid"] = str(data_ls["share_id"])
                         files = _flatten_share_entries(
                             meta_sess,
-                            base,
+                            eff_base,
                             surl,
                             data_ls["list"],
                             tokens,
@@ -976,7 +2094,7 @@ def extract_terabox_info(
                             target_fid=str(tokens.get("fid") or ""),
                         )
                         if files:
-                            return files, base, ref_out
+                            return files, eff_base, ref_out
                 except Exception:
                     continue
         finally:
@@ -1124,9 +2242,59 @@ def extract_terabox_info(
         video_title = clean_hint or tokens.get("title") or "TeraBox_Video"
     video_title = _strip_terabox_noise(video_title) or "TeraBox_Video"
 
-    # 4. If `base_stream_url` wasn't sniffed yet, construct `/share/streaming` from share tokens now!
+    # 4. Authenticated Cloud-Transfer + Official PCS `locatedownload` P2SP High-Speed Engine!
+    # Transfers shared file to `/TurboIDM_Cache` in ~200ms and mints unthrottled native client
+    # P2SP mirrors (`clienttype=17&vip=2`, `dubox;P2SP` UA) + full-length owned `/api/streaming` HLS!
     orig_duration = int((chosen_file or {}).get("duration") or 0)
-    if not base_stream_url and not raw_variant_hits:
+    formats_out: List[dict] = []
+    p2sp_added = False
+
+    has_complete_sniffed_hls = any(
+        _is_complete_hls_playlist(pl_chk, orig_size=orig_size, orig_duration=orig_duration)
+        for _hh, _mt, pl_chk, _vu in raw_variant_hits
+    )
+
+    if chosen_file and has_ndus:
+        fs_id_p2sp = str(chosen_file.get("fs_id") or chosen_file.get("fid") or active_fid or "0")
+        pcs_urls, pcs_sz, pcs_hdrs, owned_hls_hits = _transfer_and_locate_p2sp(
+            chosen_file=chosen_file,
+            surl=surl or "",
+            share_origin=origin,
+            tokens=tokens,
+            cookie_dict=cookie_dict,
+            preferred_home=preferred_home,
+            ua=ua,
+            proxies=proxies,
+            need_owned_hls=not has_complete_sniffed_hls,
+        )
+        if pcs_urls:
+            exact_p2sp_sz = pcs_sz if pcs_sz > 0 else orig_size
+            tier_p2sp = f"{orig_height}p High-Speed" if orig_height > 0 else "Original High-Speed"
+            p2sp_fmt_hdrs = dict(pcs_hdrs)
+            p2sp_fmt_hdrs["X-TurboIDM-Source-Page"] = url
+            formats_out.append(
+                {
+                    "format_id": f"terabox_p2sp_{fs_id_p2sp}",
+                    "ext": orig_ext,
+                    "resolution": f"{orig_height}p" if orig_height > 0 else "Original",
+                    "height": orig_height or 1080,
+                    "fps": 0,
+                    "filesize": exact_p2sp_sz,
+                    "size_is_exact": exact_p2sp_sz > 0,
+                    "is_audio_only": False,
+                    "idm_label": f"{orig_ext.upper()} file, quality {tier_p2sp}",
+                    "direct_url": pcs_urls[0],
+                    "video_exact_size": exact_p2sp_sz,
+                    "http_headers": p2sp_fmt_hdrs,
+                    "_rank_priority": 3,
+                }
+            )
+            p2sp_added = True
+        if owned_hls_hits:
+            raw_variant_hits.extend(owned_hls_hits)
+
+    # 4B. If `base_stream_url` wasn't sniffed and P2SP didn't run, probe `/share/streaming`
+    if not base_stream_url and not raw_variant_hits and not p2sp_added:
         fs_id = str((chosen_file or {}).get("fs_id") or (chosen_file or {}).get("fid") or active_fid or "")
         if fs_id and tokens.get("uk") and tokens.get("shareid"):
             q_st = {
@@ -1168,7 +2336,6 @@ def extract_terabox_info(
                     except Exception:
                         pass
 
-    formats_out: List[dict] = []
     seen_heights = set()
 
     for height_hint, m_type, pl, v_url in raw_variant_hits:
@@ -1183,6 +2350,14 @@ def extract_terabox_info(
         )
         tier = f"{height_hint}p HD" if height_hint >= 720 else f"{height_hint}p"
         st_hdrs = dict(dl_headers)
+        if "/api/streaming" in v_url:
+            st_p = urlparse(v_url)
+            st_hdrs["Origin"] = f"{st_p.scheme or 'https'}://{st_p.netloc}"
+            st_hdrs["Referer"] = f"{st_hdrs['Origin']}/main"
+            st_path_vals = parse_qs(st_p.query).get("path") or []
+            if st_path_vals and st_path_vals[0]:
+                st_hdrs["X-TurboIDM-Cleanup-Path"] = st_path_vals[0]
+                st_hdrs["X-TurboIDM-Home-Origin"] = st_hdrs["Origin"]
         st_hdrs["X-TurboIDM-Source-Page"] = url
         formats_out.append(
             {
@@ -1203,9 +2378,8 @@ def extract_terabox_info(
             }
         )
 
-    # 5. Multi-Mirror Chrome-TLS Direct Accelerator (`terabox_dlink_*`)
-    # Runs whenever HLS is unavailable/preview-only OR original container is non-MP4 (e.g. multi-audio `.mkv`)!
-    need_direct_dlink = bool(chosen_file) and (not formats_out or orig_ext != "mp4")
+    # 5. Multi-Mirror Chrome-TLS Direct Fallback (`terabox_dlink_*`) when P2SP unavailable
+    need_direct_dlink = (not p2sp_added) and bool(chosen_file) and (not formats_out or orig_ext != "mp4")
     if need_direct_dlink and chosen_file:
         raw_dlink = str(chosen_file.get("dlink") or "").replace("&amp;", "&").strip()
         fs_id = str(chosen_file.get("fs_id") or active_fid or "")
@@ -1258,12 +2432,17 @@ def extract_terabox_info(
         fmt_item.pop("_rank_priority", None)
 
     if not formats_out:
+        err_msg = (
+            "Please sign into TeraBox in Chrome once so TurboIDM can unlock high-speed downloads."
+            if not has_ndus
+            else "Play the TeraBox video for 2 seconds first so TurboIDM can capture its stream token."
+        )
         return {
             "title": video_title,
             "duration": int((chosen_file or {}).get("duration") or 0),
             "thumbnail": "",
             "formats": [],
-            "error": "Play the TeraBox video for 2 seconds first so TurboIDM can capture its stream token.",
+            "error": err_msg,
         }
 
     dur_out = int((chosen_file or {}).get("duration") or 0)
@@ -1402,10 +2581,10 @@ def _probe_single_dlink_candidate(
         for k, v in headers.items()
         if v and not k.lower().startswith("x-turboidm-")
     }
-    # Cross-domain TeraBox/Baidu storage edges authenticate via URL query `sign=`;
-    # stripping web-portal cookies avoids oversized header 400s on storage mirrors.
     cand_host = (urlparse(cand_url).hostname or "").lower()
-    if any(m in cand_host for m in ("1024tera.", "freeterabox.", "ddata.", "baidupcs.")):
+    # Keep `ndus` Cookie on TeraBox router hosts (`d.1024tera.com`, `d.terabox.app`, etc.)
+    # because stripping `ndus` triggers `403 {"error_code":31045,"error_msg":"user not exists"}`!
+    if "baidupcs." in cand_host and "ndus=" not in (req_h.get("Cookie") or ""):
         req_h.pop("Cookie", None)
         req_h.pop("cookie", None)
     req_h.setdefault("User-Agent", DEFAULT_UA)
@@ -1607,11 +2786,19 @@ def _mint_terabox_dlink(
     }
     if tokens.get("jsToken"):
         shared["jsToken"] = tokens["jsToken"]
-    if tokens.get("randsk"):
-        shared["sekey"] = unquote(tokens["randsk"])
+    sekey_val = unquote(tokens["randsk"]) if tokens.get("randsk") else ""
+    if sekey_val:
+        shared["sekey"] = sekey_val
+
+    api_sharedl = dict(shared)
+    api_sharedl["type"] = "download"
+    if sekey_val:
+        api_sharedl["extra"] = json.dumps({"sekey": sekey_val}, separators=(",", ":"))
 
     for ep, params in (
+        (f"{origin}/api/sharedownload", api_sharedl),
         (f"{origin}/share/download", shared),
+        ("https://www.1024terabox.com/api/sharedownload", api_sharedl),
         ("https://www.1024terabox.com/share/download", shared),
         ("https://data.terabox.com/rest/2.0/share/download", {**shared, "method": "locatedownload"}),
     ):

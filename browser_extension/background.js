@@ -647,24 +647,52 @@ async function getCookieHeaderForUrl(url) {
   try {
     const cookies = await chrome.cookies.getAll({ url });
     const map = new Map();
+    let tbHomeDom = "";
     for (const c of cookies) {
-      if (c && c.name) map.set(c.name, c.value);
+      if (c && c.name && c.value) {
+        map.set(c.name, c.value);
+        if (c.name === "ndus" && !tbHomeDom && c.domain) {
+          tbHomeDom = String(c.domain).replace(/^\.+/, "");
+        }
+      }
     }
-    // TeraBox users often log in on terabox.com / 1024terabox.com / freeterabox.com while opening a share on dm.terabox.app!
-    // Harvest `ndus`, `TSID`, `browserid`, `csrfToken` across ANY TeraBox mirror in Chrome's cookie jar.
-    if (isTeraBoxUrl(url) && !map.has("ndus")) {
-      for (const ckName of ["ndus", "TSID", "browserid", "csrfToken", "lang"]) {
+    // TeraBox users often log in on terabox.com / 1024terabox.com / dm.terabox.app across sibling mirrors!
+    // Harvest `ndus`, `ndut_fmt`, `TSID`, `browserid`, `csrfToken`, `lang`, `BDUSS` across ANY TeraBox mirror.
+    if (isTeraBoxUrl(url)) {
+      let curHost = "";
+      try {
+        curHost = new URL(url).hostname.toLowerCase();
+      } catch (_) {}
+      if (map.has("ndus") && curHost && !tbHomeDom) {
+        tbHomeDom = curHost;
+      }
+      for (const ckName of ["ndus", "ndut_fmt", "TSID", "browserid", "csrfToken", "lang", "BDUSS"]) {
         if (map.has(ckName)) continue;
         try {
           const allMatches = await chrome.cookies.getAll({ name: ckName });
+          // Prefer cookies matching current URL root domain first, then any TeraBox mirror
+          let chosen = null;
           for (const ec of allMatches) {
-            const dom = String((ec && ec.domain) || "").replace(/^\.+/, "");
-            if (ec && ec.value && TERABOX_HOST_RE.test(dom)) {
-              map.set(ckName, ec.value);
+            const dom = String((ec && ec.domain) || "").replace(/^\.+/, "").toLowerCase();
+            if (!ec || !ec.value || !TERABOX_HOST_RE.test(dom)) continue;
+            if (curHost && (curHost === dom || curHost.endsWith("." + dom))) {
+              chosen = { val: ec.value, dom };
               break;
+            }
+            if (!chosen) {
+              chosen = { val: ec.value, dom };
+            }
+          }
+          if (chosen) {
+            map.set(ckName, chosen.val);
+            if (ckName === "ndus" && !tbHomeDom) {
+              tbHomeDom = chosen.dom;
             }
           }
         } catch (_) {}
+      }
+      if (tbHomeDom) {
+        map.set("__tb_home_dom", tbHomeDom);
       }
     }
     return Array.from(map.entries())
@@ -1140,7 +1168,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             } catch (_) {}
           }
         }
-        const cacheKey = activeFid ? `${targetUrl}#fid=${activeFid}` : targetUrl;
+        const cookieUrl = targetUrl.includes("youtube.com")
+          ? "https://www.youtube.com/"
+          : targetUrl;
+        const chromeCookies = await getCookieHeaderForUrl(cookieUrl);
+        const tbAuthTag = isTeraBoxUrl(targetUrl)
+          ? /(?:^|;\s*)ndus=[^;]{12,}/.test(chromeCookies)
+            ? "#ndus=1"
+            : "#ndus=0"
+          : "";
+        const cacheKey = `${activeFid ? `${targetUrl}#fid=${activeFid}` : targetUrl}${tbAuthTag}`;
 
         if (!msg.force) {
           const cached = formatCache.get(cacheKey);
@@ -1158,10 +1195,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         // yt-dlp / TeraBox extraction
         const chromeStreams = getSniffedStreamsForTab(tabId);
-        const cookieUrl = targetUrl.includes("youtube.com")
-          ? "https://www.youtube.com/"
-          : targetUrl;
-        const chromeCookies = await getCookieHeaderForUrl(cookieUrl);
         const res = await postToTurboIDM(
           "/api/video/formats",
           {

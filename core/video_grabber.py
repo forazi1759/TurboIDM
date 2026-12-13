@@ -45,7 +45,9 @@ from core.models import DownloadItem, DownloadStatus, SegmentState
 from core.terabox_extractor import (
     CFFI_HTTP_V1_1,
     HAS_CURL_CFFI,
+    P2SP_UA,
     cffi_requests,
+    cleanup_terabox_cache_file_async,
     extract_terabox_info,
     extract_terabox_surl,
     get_cached_hls_playlist,
@@ -54,6 +56,7 @@ from core.terabox_extractor import (
     is_terabox_url,
     parse_hls_playlist,
     probe_hls_playlist_and_size,
+    refresh_terabox_p2sp_links,
 )
 from core.utils import format_bytes, probe_url, sanitize_filename, split_filename_ext
 
@@ -940,6 +943,8 @@ class VideoDownloadWorker:
     CHUNK_SIZE = STREAM_READ_CHUNK  # 256 KB direct raw socket reads
     RANGE_BURST_BYTES = 6 * 1024 * 1024  # 6 MB Keep-Alive bursts for generic CDNs
     YT_RANGE_BURST_BYTES = 10 * 1024 * 1024  # 10 MB `&range=` bursts matching Chrome/Real IDM on YouTube GGC!
+    TB_P2SP_BURST_BYTES = 2 * 1024 * 1024  # 2 MB P2SP Keep-Alive Range bursts (matches TeraBridge PCS client)
+    TB_ANTI_THROTTLE_BURST_BYTES = 256 * 1024  # 256 KB burst window if an edge enforces limit_rate_after
     YT_MAX_CONNECTIONS = 8  # Real IDM's 8-conn sweet spot on googlevideo.com (avoids 16-socket per-IP throttle)
     TB_MAX_CONNECTIONS = 8  # 8 dedicated Chrome-TLS sockets striped across TeraBox CDN mirrors (avoids 16-SYN tarpit)
     MIN_SEGMENT_SIZE = 256 * 1024
@@ -965,6 +970,8 @@ class VideoDownloadWorker:
         self.on_paused = on_paused
 
         self._lock = threading.RLock()
+        self._tb_refresh_lock = threading.Lock()
+        self._tb_last_refresh_ts: float = 0.0
         self._stop_event = threading.Event()
         self._pause_requested = False
         self._thread: Optional[threading.Thread] = None
@@ -1038,8 +1045,12 @@ class VideoDownloadWorker:
             if fmt.audio_exact_size > 0:
                 self.item.audio_exact_size = fmt.audio_exact_size
             if fmt.http_headers:
-                merged = dict(fmt.http_headers)
-                merged.update(self.item.headers or {})
+                if is_terabox_url(self.item.url) or fmt.http_headers.get("X-TurboIDM-P2SP") == "1":
+                    merged = dict(self.item.headers or {})
+                    merged.update(fmt.http_headers)
+                else:
+                    merged = dict(fmt.http_headers)
+                    merged.update(self.item.headers or {})
                 self.item.headers = merged
 
     def _probe_exact_stream_size(self, stream_url: str) -> Tuple[int, bool]:
@@ -1085,8 +1096,12 @@ class VideoDownloadWorker:
                         if self.item.total_size <= 0 and fmt.filesize > 0:
                             self.item.total_size = fmt.filesize
                         if fmt.http_headers:
-                            merged = dict(fmt.http_headers)
-                            merged.update(self.item.headers or {})
+                            if is_terabox_url(self.item.url) or fmt.http_headers.get("X-TurboIDM-P2SP") == "1":
+                                merged = dict(self.item.headers or {})
+                                merged.update(fmt.http_headers)
+                            else:
+                                merged = dict(fmt.http_headers)
+                                merged.update(self.item.headers or {})
                             self.item.headers = merged
 
             if self._stop_event.is_set():
@@ -1096,17 +1111,18 @@ class VideoDownloadWorker:
             has_dash_audio = bool(self.item.direct_audio_url)
             ffmpeg_exe = get_ffmpeg_executable()
 
-            # Auto-rescue stalled TeraBox `terabox_dlink_*` items (e.g. queued from v6.42.4/v6.42.5)
-            # onto either verified complete `/share/streaming` HLS OR Multi-Mirror Chrome-TLS CDN pool!
-            has_mirror_pool = bool((self.item.headers or {}).get("X-TurboIDM-Mirror-Pool"))
+            # Auto-upgrade legacy/non-P2SP TeraBox `terabox_dlink_*` queue items onto
+            # Official PCS `locatedownload` P2SP mirrors (preserving `.part` progress if same size)!
+            is_tb_p2sp_ready = str((self.item.headers or {}).get("X-TurboIDM-P2SP") or "") == "1"
             if (
                 is_terabox_url(self.item.url)
                 and not is_hls_like_url(self.item.direct_video_url or "")
-                and (self.item.yt_format_id or "").startswith("terabox_dlink_")
-                and (self.item.downloaded_size < 20 * 1024 * 1024 or not has_mirror_pool)
+                and not is_tb_p2sp_ready
             ):
                 ck = str((self.item.headers or {}).get("Cookie") or "")
                 ua = str((self.item.headers or {}).get("User-Agent") or "")
+                if "dubox;p2sp" in ua.lower():
+                    ua = ""
                 rescued_info = fetch_video_info_cached(
                     self.item.url,
                     self.config,
@@ -1114,13 +1130,38 @@ class VideoDownloadWorker:
                     chrome_cookies=ck,
                     chrome_ua=ua,
                 )
+                p2sp_cands = [
+                    f
+                    for f in rescued_info.formats
+                    if not is_hls_like_url(f.direct_url or "")
+                    and (f.http_headers or {}).get("X-TurboIDM-P2SP") == "1"
+                ]
                 hls_cands = [
                     f for f in rescued_info.formats if is_hls_like_url(f.direct_url or "")
                 ]
                 dlink_cands = [
                     f for f in rescued_info.formats if not is_hls_like_url(f.direct_url or "")
                 ]
-                if hls_cands and self.item.downloaded_size < 20 * 1024 * 1024:
+                if p2sp_cands:
+                    chosen_p2sp = p2sp_cands[0]
+                    same_size = (
+                        self.item.video_exact_size > 0
+                        and chosen_p2sp.video_exact_size == self.item.video_exact_size
+                    )
+                    self.item.yt_format_id = chosen_p2sp.format_id
+                    self.item.direct_video_url = chosen_p2sp.direct_url
+                    if chosen_p2sp.video_exact_size > 0:
+                        self.item.video_exact_size = chosen_p2sp.video_exact_size
+                        self.item.total_size = chosen_p2sp.video_exact_size
+                    if chosen_p2sp.http_headers:
+                        merged_h = dict(self.item.headers or {})
+                        merged_h.update(chosen_p2sp.http_headers)
+                        self.item.headers = merged_h
+                    if not same_size or len(self.item.segments) > self.TB_MAX_CONNECTIONS:
+                        shutil.rmtree(self.temp_folder, ignore_errors=True)
+                        self.item.segments = []
+                        self.item.downloaded_size = 0
+                elif hls_cands and self.item.downloaded_size < 20 * 1024 * 1024:
                     chosen_hls = hls_cands[0]
                     self.item.yt_format_id = chosen_hls.format_id
                     self.item.direct_video_url = chosen_hls.direct_url
@@ -1152,7 +1193,6 @@ class VideoDownloadWorker:
                         merged_h = dict(self.item.headers or {})
                         merged_h.update(chosen_dl.http_headers)
                         self.item.headers = merged_h
-                    # If <16 MB was downloaded across 16 tarpitted connections, re-slice cleanly into 8 mirrors!
                     if not same_size or (
                         self.item.downloaded_size < 16 * 1024 * 1024
                         and len(self.item.segments) > self.TB_MAX_CONNECTIONS
@@ -1329,6 +1369,7 @@ class VideoDownloadWorker:
         self.item.completed_at = time.time()
         self.on_progress(self.item)
         self.on_complete(self.item)
+        self._trigger_terabox_cleanup()
         return True
 
     def _prepare_media_segments(self, has_audio: bool) -> None:
@@ -1419,6 +1460,45 @@ class VideoDownloadWorker:
             urls.append(stream_url)
         return urls
 
+    def _trigger_terabox_cleanup(self) -> None:
+        """Remove temporary `/TurboIDM_Cache/...` cloud file asynchronously after 100% completion."""
+        hdrs = self.item.headers or {}
+        cleanup_path = str(hdrs.get("X-TurboIDM-Cleanup-Path") or "").strip()
+        if not cleanup_path:
+            return
+        home_origin = str(hdrs.get("X-TurboIDM-Home-Origin") or "").strip()
+        cookie_str = str(hdrs.get("Cookie") or "").strip()
+        cleanup_terabox_cache_file_async(
+            cleanup_path,
+            home_origin,
+            cookie_str,
+            proxies=self.config.get_proxies(),
+        )
+
+    def _refresh_terabox_mirrors(self) -> List[str]:
+        """Thread-safe mid-download refresher for expired 401/403/410 TeraBox P2SP URLs."""
+        with self._tb_refresh_lock:
+            now = time.monotonic()
+            if (now - self._tb_last_refresh_ts) < 6.0:
+                return self._get_terabox_mirror_pool(self.item.direct_video_url or "")
+            self._tb_last_refresh_ts = now
+            hdrs = dict(self.item.headers or {})
+            src_page = str(hdrs.get("X-TurboIDM-Source-Page") or self.item.url or "").strip()
+            fresh_urls, fresh_hdrs = refresh_terabox_p2sp_links(
+                src_page,
+                headers=hdrs,
+                proxies=self.config.get_proxies(),
+            )
+            if fresh_urls:
+                with self._lock:
+                    self.item.direct_video_url = fresh_urls[0]
+                    if fresh_hdrs:
+                        merged = dict(self.item.headers or {})
+                        merged.update(fresh_hdrs)
+                        self.item.headers = merged
+                return fresh_urls
+            return []
+
     def _media_worker_loop(self, initial_seg: SegmentState, v_url: str, a_url: str) -> None:
         """Download assigned segment, then dynamically steal work from slow video segments!"""
         proxies = self.config.get_proxies()
@@ -1504,7 +1584,12 @@ class VideoDownloadWorker:
             or is_terabox_url(self.item.url)
             or bool((self.item.headers or {}).get("X-TurboIDM-Mirror-Pool"))
         )
+        is_tb_p2sp = is_tb_cdn and (
+            str((self.item.headers or {}).get("X-TurboIDM-P2SP") or "") == "1"
+            or "dubox;p2sp" in str((self.item.headers or {}).get("User-Agent") or "").lower()
+        )
         tb_mirrors = self._get_terabox_mirror_pool(stream_url) if is_tb_cdn else [stream_url]
+        tb_burst_size = self.TB_P2SP_BURST_BYTES
         use_yt_query_range = is_yt_cdn
         burst_size = self.YT_RANGE_BURST_BYTES if is_yt_cdn else self.RANGE_BURST_BYTES
         # Never forward internal `X-TurboIDM-*` metadata headers to external CDNs!
@@ -1517,14 +1602,23 @@ class VideoDownloadWorker:
             # fbcdn.net authenticates via signed query params; cross-domain facebook.com cookies can cause 400/403
             base_headers.pop("Cookie", None)
             base_headers.pop("cookie", None)
-        ua = self.config.get("user_agent", "")
-        if ua and not any(k.lower() == "user-agent" for k in base_headers):
-            base_headers["User-Agent"] = ua
+        if is_tb_p2sp:
+            base_headers["User-Agent"] = P2SP_UA
+        else:
+            ua = self.config.get("user_agent", "")
+            if ua and not any(k.lower() == "user-agent" for k in base_headers):
+                base_headers["User-Agent"] = ua
         base_headers["Accept-Encoding"] = "identity"
         base_headers["Connection"] = "keep-alive"
         if is_yt_cdn:
             base_headers.setdefault("Origin", "https://www.youtube.com")
             base_headers.setdefault("Referer", "https://www.youtube.com/")
+        elif is_tb_p2sp:
+            # Native P2SP client request signature — do NOT add Chrome `Sec-Fetch-*` headers!
+            base_headers.setdefault("Accept", "*/*")
+            for k_rm in list(base_headers.keys()):
+                if k_rm.lower().startswith("sec-fetch-") or k_rm.lower().startswith("sec-ch-"):
+                    base_headers.pop(k_rm, None)
         elif is_tb_cdn:
             base_headers.setdefault("Accept", "*/*")
             base_headers.setdefault("Accept-Language", "en-US,en;q=0.9")
@@ -1570,17 +1664,26 @@ class VideoDownloadWorker:
                 ) as rs:
                     yield rs
 
+        part_file = self._part_path(seg)
         while not self._stop_event.is_set():
             with self._lock:
+                if part_file.exists():
+                    disk_sz = part_file.stat().st_size
+                    if seg.total_bytes > 0 and disk_sz > seg.total_bytes:
+                        with open(part_file, "r+b") as tfh:
+                            tfh.truncate(seg.total_bytes)
+                        disk_sz = seg.total_bytes
+                    seg.downloaded = disk_sz
                 if seg.downloaded >= seg.total_bytes and seg.total_bytes > 0:
                     seg.finished = True
                     seg.status = "Finished"
                     seg.speed = 0.0
                     return True
                 range_start = seg.start_byte + seg.downloaded
-                # TeraBox storage edges throttle frequent Range handshakes; stream full segment continuously!
                 if is_tb_cdn:
-                    range_end = seg.end_byte
+                    # 2 MB Keep-Alive Range bursts (matching TeraBridge PCS client),
+                    # stepping down to 256 KB burst windows if an edge enforces limit_rate_after!
+                    range_end = min(seg.end_byte, range_start + tb_burst_size - 1)
                 else:
                     range_end = min(seg.end_byte, range_start + burst_size - 1)
 
@@ -1598,7 +1701,11 @@ class VideoDownloadWorker:
                 elif is_tb_cdn:
                     req_url = tb_mirrors[(seg.index + mirror_rot) % len(tb_mirrors)]
                     tb_host = (urlparse(req_url).hostname or "").lower()
-                    if any(m in tb_host for m in ("1024tera.", "freeterabox.", "ddata.", "baidupcs.")):
+                    if (
+                        not is_tb_p2sp
+                        and "baidupcs." in tb_host
+                        and "ndus=" not in (req_headers.get("Cookie") or "")
+                    ):
                         req_headers.pop("Cookie", None)
                         req_headers.pop("cookie", None)
                     req_headers["Range"] = f"bytes={range_start}-{range_end}"
@@ -1613,10 +1720,25 @@ class VideoDownloadWorker:
                         use_yt_query_range = False
                         continue
 
-                    if is_tb_cdn and resp.status_code in (403, 404, 429, 502, 503, 504) and len(tb_mirrors) > 1:
+                    if is_tb_cdn and resp.status_code in (401, 403, 404, 410, 429, 502, 503, 504):
                         mirror_rot += 1
-                        if mirror_rot <= len(tb_mirrors):
+                        if mirror_rot < len(tb_mirrors):
                             continue
+                        if resp.status_code in (401, 403, 410):
+                            refreshed = self._refresh_terabox_mirrors()
+                            if refreshed:
+                                tb_mirrors = refreshed
+                                mirror_rot = 0
+                                base_headers = {
+                                    k: v
+                                    for k, v in (self.item.headers or {}).items()
+                                    if v and not k.lower().startswith("x-turboidm-")
+                                }
+                                if is_tb_p2sp:
+                                    base_headers["User-Agent"] = P2SP_UA
+                                base_headers["Accept-Encoding"] = "identity"
+                                base_headers["Connection"] = "keep-alive"
+                                continue
 
                     if resp.status_code in (403, 410) and not is_tb_cdn:
                         # Expired or restricted YouTube CDN URL -> trigger seamless yt-dlp fallback
@@ -1644,7 +1766,6 @@ class VideoDownloadWorker:
                     seg.status = (
                         "Receiving audio..." if seg.stream_role == "audio" else "Receiving data..."
                     )
-                    part_file = self._part_path(seg)
                     mode = "ab" if seg.downloaded > 0 and part_file.exists() else "wb"
                     last_tick = time.monotonic()
                     tick_bytes = 0
@@ -1689,6 +1810,26 @@ class VideoDownloadWorker:
                                 seg.speed = inst if seg.speed <= 0 else (seg.speed * 0.4 + inst * 0.6)
                                 tick_bytes = 0
                                 last_tick = now
+
+                                # Anti-throttle burst breaker for TeraBox `limit_rate_after 256k; limit_rate 3760`:
+                                # If socket bursted >=192 KB and then drops to <25 KB/s, cut off the slow tail
+                                # immediately and switch to 256 KB pipelined Range bursts!
+                                if (
+                                    is_tb_cdn
+                                    and self.global_limiter.rate_bps <= 0
+                                    and self.local_limiter.rate_bps <= 0
+                                    and burst_received >= 192 * 1024
+                                    and inst < 25 * 1024
+                                ):
+                                    with self._lock:
+                                        seg.downloaded += written
+                                    fh.flush()
+                                    tb_burst_size = self.TB_ANTI_THROTTLE_BURST_BYTES
+                                    if len(tb_mirrors) > 1:
+                                        mirror_rot += 1
+                                    rotated_for_speed = True
+                                    break
+
                                 # Watchdog: rotate to another verified CDN mirror if current edge crawls!
                                 if (
                                     self.global_limiter.rate_bps <= 0
@@ -1699,7 +1840,10 @@ class VideoDownloadWorker:
                                     )
                                 ):
                                     slow_streak += 1
-                                    if slow_streak >= 18:  # ~3.6s crawling on a throttled CDN socket
+                                    if slow_streak >= 12:
+                                        with self._lock:
+                                            seg.downloaded += written
+                                        fh.flush()
                                         if is_tb_cdn and len(tb_mirrors) > 1:
                                             mirror_rot += 1
                                             rotated_for_speed = True
@@ -1714,6 +1858,8 @@ class VideoDownloadWorker:
                                     seg.status = "Finished"
                                     seg.speed = 0.0
                                     return True
+                            if burst_received >= burst_expected:
+                                break
 
                     if rotated_for_speed:
                         continue
@@ -1944,7 +2090,7 @@ class VideoDownloadWorker:
         hdrs = {
             k: v
             for k, v in (self.item.headers or {}).items()
-            if v and k != "X-TurboIDM-Source-Page"
+            if v and not k.lower().startswith("x-turboidm-")
         }
         try:
             with requests.get(
@@ -2681,6 +2827,7 @@ class VideoDownloadWorker:
             s.speed = 0.0
         self.on_progress(self.item)
         self.on_complete(self.item)
+        self._trigger_terabox_cleanup()
         return True
 
     def _run_ytdlp_fallback(self, ffmpeg_exe: Optional[str]) -> None:
